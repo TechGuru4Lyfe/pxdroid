@@ -1,0 +1,24 @@
+<resources>
+    <string name="app_name">pxdroid</string>
+    <string name="intro">Pixels with a Qualcomm chip, with the Android version they came with.</string>
+    <string name="sub">%1$d · %2$s · Android %3$s</string>
+    <string name="not_yet">This Android version does not start yet</string>
+    <string name="ready">Ready, tap to start</string>
+    <string name="needs_download">%1$d MB to download</string>
+    <string name="download_ask">The system files are downloaded once from Google\'s own server (%1$d MB) and checked. Google\'s Android SDK license applies to them (developer.android.com/studio/terms). By downloading you accept that license.</string>
+    <string name="download">Accept and download</string>
+    <string name="downloading">Downloading… %1$d%%</string>
+    <string name="checking">Checking… %1$d%%</string>
+    <string name="unpacking">Unpacking… %1$d%%</string>
+    <string name="starting">Starting. The first start can take a few minutes.</string>
+    <string name="failed">That did not work</string>
+    <string name="no_space">At least %1$d GB of free space is needed.</string>
+    <string name="too_slow">The phone was too busy and Android could not start in time. Close other apps and try again.</string>
+    <string name="wipe">Erase</string>
+    <string name="wipe_ask">Erase all apps, files and settings inside %1$s? This cannot be undone.</string>
+    <string name="k_power">Power</string>
+    <string name="k_down">Vol −</string>
+    <string name="k_up">Vol +</string>
+    <string name="k_close">Close</string>
+    <string name="close_ask">Turn off the virtual phone? What you did in it is kept.</string>
+</resources>

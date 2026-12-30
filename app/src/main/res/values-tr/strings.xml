@@ -1,0 +1,23 @@
+<resources>
+    <string name="intro">Qualcomm işlemcili Pixel\'ler, çıktıkları Android sürümüyle.</string>
+    <string name="sub">%1$d · %2$s · Android %3$s</string>
+    <string name="not_yet">Bu Android sürümü henüz açılmıyor</string>
+    <string name="ready">Hazır, başlatmak için dokun</string>
+    <string name="needs_download">%1$d MB indirilecek</string>
+    <string name="download_ask">Sistem dosyaları Google\'ın kendi sunucusundan bir kez indirilir (%1$d MB) ve doğrulanır. Bu dosyalar için Google\'ın Android SDK lisansı geçerlidir (developer.android.com/studio/terms). İndirerek bu lisansı kabul edersin.</string>
+    <string name="download">Kabul et ve indir</string>
+    <string name="downloading">İndiriliyor… %%%1$d</string>
+    <string name="checking">Doğrulanıyor… %%%1$d</string>
+    <string name="unpacking">Açılıyor… %%%1$d</string>
+    <string name="starting">Başlatılıyor. İlk açılış birkaç dakika sürebilir.</string>
+    <string name="failed">Olmadı</string>
+    <string name="no_space">En az %1$d GB boş alan gerekli.</string>
+    <string name="too_slow">Telefon bu sırada çok yoğundu ve Android zamanında başlayamadı. Diğer uygulamaları kapatıp yeniden dene.</string>
+    <string name="wipe">Sil</string>
+    <string name="wipe_ask">%1$s içindeki tüm uygulamalar, dosyalar ve ayarlar silinsin mi? Bu geri alınamaz.</string>
+    <string name="k_power">Güç</string>
+    <string name="k_down">Ses −</string>
+    <string name="k_up">Ses +</string>
+    <string name="k_close">Kapat</string>
+    <string name="close_ask">Sanal telefon kapatılsın mı? İçinde yaptıkların kalır.</string>
+</resources>

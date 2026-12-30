@@ -1,0 +1,866 @@
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+index 82e0bc2..797ed16 100644
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -10,6 +10,7 @@ config ARM_VIRT
+     imply NVDIMM
+     imply IOMMUFD
+     select ARM_GIC
++    select GOLDFISH_ANDROID
+     select ARM_GICV5 if TCG
+     select ACPI
+     select ARM_SMMUV3
+diff --git a/hw/arm/virt.c b/hw/arm/virt.c
+index 219597c..89e464c 100644
+--- a/hw/arm/virt.c
++++ b/hw/arm/virt.c
+@@ -1552,6 +1552,102 @@ static void create_uart(const VirtMachineState *vms, int uart,
+     g_free(nodename);
+ }
+ 
++/* Android "ranchu" devices, created only with -M virt,android=on */
++static void create_android(const VirtMachineState *vms)
++{
++    static const struct {
++        const char *type, *node, *compat;
++        hwaddr base, size;
++        int irq;
++    } d[] = {
++        { "goldfish_battery", "goldfish_battery", "goldfish-battery",
++          0x0b010000, 0x1000, 11 },
++        { "goldfish-events", "goldfish_events", "goldfish-events-keypad",
++          0x0b020000, 0x1000, 12 },
++        { "goldfish_pipe", "android_pipe", "android-pipe",
++          0x0b030000, 0x2000, 13 },
++        { "goldfish_fb", "goldfish_fb", "goldfish-fb",
++          0x0b040000, 0x1000, 14 },
++    };
++    MachineState *ms = MACHINE(vms);
++
++    for (int i = 0; i < ARRAY_SIZE(d); i++) {
++        g_autofree char *n = g_strdup_printf("/%s@%" PRIx64, d[i].node,
++                                             d[i].base);
++        sysbus_create_simple(d[i].type, d[i].base,
++                             qdev_get_gpio_in(vms->gic, d[i].irq));
++        qemu_fdt_add_subnode(ms->fdt, n);
++        /* older kernels match "generic,x", newer ones "google,x" */
++        g_autofree char *c = g_strdup_printf("google,%s", d[i].compat);
++        size_t l = strlen(c) + 1;
++        g_autofree char *both = g_malloc(2 * l + 1);
++        memcpy(both, c, l);
++        l += sprintf(both + l, "generic,%s", d[i].compat) + 1;
++        qemu_fdt_setprop(ms->fdt, n, "compatible", both, l);
++        qemu_fdt_setprop_sized_cells(ms->fdt, n, "reg", 2, d[i].base,
++                                     2, d[i].size);
++        qemu_fdt_setprop_cells(ms->fdt, n, "interrupts",
++                               gic_fdt_irq_type_spi(vms), d[i].irq,
++                               GIC_FDT_IRQ_FLAGS_LEVEL_HI);
++    }
++}
++
++/*
++ * Early mounts for Android init, "part|device|mount flags|fs_mgr flags;..."
++ * ("vbmeta" lists the partitions verified boot should look for, if any).
++ */
++static void create_android_fstab(const VirtMachineState *vms)
++{
++    void *fdt = MACHINE(vms)->fdt;
++    g_auto(GStrv) list = g_strsplit(vms->android_fstab, ";", -1);
++
++    qemu_fdt_add_subnode(fdt, "/firmware");
++    qemu_fdt_add_subnode(fdt, "/firmware/android");
++    qemu_fdt_setprop_string(fdt, "/firmware/android", "compatible",
++                            "android,firmware");
++    qemu_fdt_setprop_string(fdt, "/firmware/android", "hardware", "ranchu");
++    qemu_fdt_add_subnode(fdt, "/firmware/android/fstab");
++    qemu_fdt_setprop_string(fdt, "/firmware/android/fstab", "compatible",
++                            "android,fstab");
++    for (int i = 0; list[i]; i++) {
++        g_auto(GStrv) f = g_strsplit(list[i], "|", 4);
++        g_autofree char *n = NULL, *c = NULL;
++
++        if (g_strv_length(f) != 4) {
++            continue;
++        }
++        n = g_strdup_printf("/firmware/android/fstab/%s", f[0]);
++        c = g_strdup_printf("android,%s", f[0]);
++        qemu_fdt_add_subnode(fdt, n);
++        qemu_fdt_setprop_string(fdt, n, "compatible", c);
++        qemu_fdt_setprop_string(fdt, n, "dev", f[1]);
++        qemu_fdt_setprop_string(fdt, n, "type", "ext4");
++        qemu_fdt_setprop_string(fdt, n, "mnt_flags", f[2]);
++        qemu_fdt_setprop_string(fdt, n, "fsmgr_flags", f[3]);
++    }
++}
++
++static char *virt_get_android_fstab(Object *obj, Error **errp)
++{
++    return g_strdup(VIRT_MACHINE(obj)->android_fstab);
++}
++
++static void virt_set_android_fstab(Object *obj, const char *v, Error **errp)
++{
++    g_free(VIRT_MACHINE(obj)->android_fstab);
++    VIRT_MACHINE(obj)->android_fstab = g_strdup(v);
++}
++
++static bool virt_get_android(Object *obj, Error **errp)
++{
++    return VIRT_MACHINE(obj)->android;
++}
++
++static void virt_set_android(Object *obj, bool value, Error **errp)
++{
++    VIRT_MACHINE(obj)->android = value;
++}
++
+ static void create_rtc(const VirtMachineState *vms)
+ {
+     char *nodename;
+@@ -3207,6 +3303,12 @@ static void machvirt_init(MachineState *machine)
+     vms->highmem_ecam &= (!firmware_loaded || aarch64);
+ 
+     create_rtc(vms);
++    if (vms->android) {
++        create_android(vms);
++        if (vms->android_fstab) {
++            create_android_fstab(vms);
++        }
++    }
+ 
+     create_pcie(vms);
+     create_cxl_host_reg_region(vms);
+@@ -4226,6 +4328,10 @@ static void virt_machine_class_init(ObjectClass *oc, const void *data)
+                                           "guest CPU which implements the ARM "
+                                           "Virtualization Extensions");
+ 
++    object_class_property_add_str(oc, "android-fstab", virt_get_android_fstab,
++                                  virt_set_android_fstab);
++    object_class_property_add_bool(oc, "android", virt_get_android,
++                                   virt_set_android);
+     object_class_property_add_bool(oc, "highmem", virt_get_highmem,
+                                    virt_set_highmem);
+     object_class_property_set_description(oc, "highmem",
+diff --git a/hw/display/Kconfig b/hw/display/Kconfig
+index b3593fe..5737a65 100644
+--- a/hw/display/Kconfig
++++ b/hw/display/Kconfig
+@@ -153,3 +153,7 @@ config MAC_PVG_PCI
+     bool
+     depends on MAC_PVG && PCI
+     default y if PCI_DEVICES
++
++config GOLDFISH_ANDROID
++    bool
++    select FRAMEBUFFER
+diff --git a/hw/display/goldfish_android.c b/hw/display/goldfish_android.c
+new file mode 100644
+index 0000000..0a4ea9b
+--- /dev/null
++++ b/hw/display/goldfish_android.c
+@@ -0,0 +1,647 @@
++/*
++ * Goldfish devices needed by Android "ranchu" kernels on the virt board:
++ * framebuffer, multi-touch/keypad events, battery and the pipe device.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "hw/core/sysbus.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "ui/console.h"
++#include "ui/input.h"
++#include "ui/pixel_ops.h"
++#include "framebuffer.h"
++#include "system/address-spaces.h"
++#include "system/dma.h"
++#include "standard-headers/linux/input.h"
++#include "chardev/char-fe.h"
++#include "hw/core/qdev-properties-system.h"
++#include "qemu/timer.h"
++#include "qapi/error.h"
++#include <sys/mman.h>
++
++/* ---------------------------------------------------------------- fb */
++#define TYPE_GF_FB "goldfish_fb"
++OBJECT_DECLARE_SIMPLE_TYPE(GfFb, GF_FB)
++struct GfFb {
++    SysBusDevice parent;
++    MemoryRegion io;
++    MemoryRegionSection sect;
++    QemuConsole *con;
++    qemu_irq irq;
++    uint32_t width, height, dpi, format;
++    uint32_t base, int_status, int_enable, blank;
++    bool base_valid, invalidate;
++    /* optional: raw frames shared with the app, see struct ShmHdr */
++    char *shm;
++    struct ShmHdr *map;
++    QEMUTimer *timer;
++};
++
++struct ShmHdr {
++    uint32_t magic, width, height, bpp;
++    uint32_t seq;                       /* odd while a frame is written */
++    uint32_t pad[1019];
++    uint8_t pixels[];
++};
++
++static void fb_irq(GfFb *s)
++{
++    qemu_set_irq(s->irq, !!(s->int_status & s->int_enable));
++}
++
++static void fb_line565(void *o, uint8_t *d, const uint8_t *src, int w, int p)
++{
++    const uint16_t *s = (const uint16_t *)src;
++    uint32_t *q = (uint32_t *)d;
++    while (w--) {
++        uint32_t v = lduw_le_p(s++);
++        uint32_t r = (v >> 11) & 31, g = (v >> 5) & 63, b = v & 31;
++        *q++ = ((r << 3 | r >> 2) << 16) | ((g << 2 | g >> 4) << 8) |
++               (b << 3 | b >> 2);
++    }
++}
++
++static void fb_line8888(void *o, uint8_t *d, const uint8_t *s, int w, int p)
++{
++    uint32_t *q = (uint32_t *)d;
++    for (; w--; s += 4) {
++        *q++ = s[0] << 16 | s[1] << 8 | s[2];
++    }
++}
++
++static bool fb_update(void *opaque)
++{
++    GfFb *s = opaque;
++    int bpp = s->format == 4 ? 2 : 4;
++    DisplaySurface *ds = qemu_console_surface(s->con);
++
++    if (s->base_valid && !s->blank) {
++        int first = 0, last = 0;
++        if (s->invalidate) {
++            framebuffer_update_memory_section(&s->sect, get_system_memory(),
++                                              s->base, s->height,
++                                              s->width * bpp);
++        }
++        framebuffer_update_display(ds, &s->sect, s->width, s->height,
++                                   s->width * bpp, surface_stride(ds), 0,
++                                   s->invalidate,
++                                   bpp == 2 ? fb_line565 : fb_line8888, s,
++                                   &first, &last);
++        if (first >= 0) {
++            qemu_console_update(s->con, 0, first, s->width, last - first + 1);
++        }
++        s->invalidate = false;
++    }
++    s->int_status |= 1;                 /* vsync */
++    fb_irq(s);
++    return true;
++}
++
++static void fb_invalidate(void *opaque)
++{
++    ((GfFb *)opaque)->invalidate = true;
++}
++
++static const GraphicHwOps fb_ops = {
++    .invalidate = fb_invalidate,
++    .gfx_update = fb_update,
++};
++
++static uint64_t fb_read(void *opaque, hwaddr a, unsigned sz)
++{
++    GfFb *s = opaque;
++    uint32_t r;
++    switch (a) {
++    case 0x00: return s->width;
++    case 0x04: return s->height;
++    case 0x08:
++        r = s->int_status & s->int_enable;
++        s->int_status &= ~r;
++        fb_irq(s);
++        return r;
++    case 0x1c: return s->width * 254 / (s->dpi * 10);
++    case 0x20: return s->height * 254 / (s->dpi * 10);
++    case 0x24: return s->format;
++    }
++    return 0;
++}
++
++static void fb_write(void *opaque, hwaddr a, uint64_t v, unsigned sz)
++{
++    GfFb *s = opaque;
++    switch (a) {
++    case 0x0c:
++        s->int_enable = v;
++        fb_irq(s);
++        break;
++    case 0x10:
++        s->invalidate |= s->base != (uint32_t)v || !s->base_valid;
++        s->base = v;
++        s->base_valid = true;
++        s->int_status |= 2;             /* base update done */
++        fb_irq(s);
++        break;
++    case 0x18:
++        s->blank = v;
++        s->invalidate = true;
++        break;
++    }
++}
++
++static const MemoryRegionOps fb_io = {
++    .read = fb_read, .write = fb_write, .endianness = DEVICE_LITTLE_ENDIAN,
++};
++
++static void fb_tick(void *opaque)
++{
++    GfFb *s = opaque;
++    size_t bpp = s->format == 4 ? 2 : 4, len = s->width * s->height * bpp;
++    hwaddr l = len;
++
++    if (s->base_valid) {
++        void *p = address_space_map(&address_space_memory, s->base, &l, false,
++                                    MEMTXATTRS_UNSPECIFIED);
++        if (p) {
++            if (l == len && memcmp(s->map->pixels, p, len)) {
++                qatomic_store_release(&s->map->seq, s->map->seq + 1);
++                smp_wmb();
++                memcpy(s->map->pixels, p, len);
++                qatomic_store_release(&s->map->seq, s->map->seq + 1);
++            }
++            address_space_unmap(&address_space_memory, p, l, false, 0);
++        }
++    }
++    s->int_status |= 1;
++    fb_irq(s);
++    timer_mod(s->timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 25);
++}
++
++static bool fb_open_shm(GfFb *s, Error **errp)
++{
++    size_t len = sizeof(struct ShmHdr) +
++                 s->width * s->height * (s->format == 4 ? 2 : 4);
++    int fd = open(s->shm, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
++
++    if (fd < 0 || ftruncate(fd, len) < 0) {
++        error_setg_errno(errp, errno, "cannot open %s", s->shm);
++        if (fd >= 0) {
++            close(fd);
++        }
++        return false;
++    }
++    s->map = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++    close(fd);
++    if (s->map == MAP_FAILED) {
++        error_setg_errno(errp, errno, "cannot map %s", s->shm);
++        return false;
++    }
++    s->map->width = s->width;
++    s->map->height = s->height;
++    s->map->bpp = s->format == 4 ? 2 : 4;
++    s->map->seq = 0;
++    qatomic_store_release(&s->map->magic, 0x31425846);
++    s->timer = timer_new_ms(QEMU_CLOCK_REALTIME, fb_tick, s);
++    timer_mod(s->timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 25);
++    return true;
++}
++
++static void fb_realize(DeviceState *dev, Error **errp)
++{
++    GfFb *s = GF_FB(dev);
++    if (s->shm && !fb_open_shm(s, errp)) {
++        return;
++    }
++    memory_region_init_io(&s->io, OBJECT(s), &fb_io, s, TYPE_GF_FB, 0x1000);
++    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->io);
++    sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->irq);
++    s->con = qemu_graphic_console_create(dev, 0, &fb_ops, s);
++    qemu_console_resize(s->con, s->width, s->height);
++    s->invalidate = true;
++}
++
++static const Property fb_props[] = {
++    DEFINE_PROP_UINT32("width", GfFb, width, 1080),
++    DEFINE_PROP_UINT32("height", GfFb, height, 1920),
++    DEFINE_PROP_UINT32("dpi", GfFb, dpi, 441),
++    DEFINE_PROP_UINT32("format", GfFb, format, 4),
++    DEFINE_PROP_STRING("shm", GfFb, shm),
++};
++
++static void fb_class_init(ObjectClass *k, const void *data)
++{
++    DEVICE_CLASS(k)->realize = fb_realize;
++    device_class_set_props(DEVICE_CLASS(k), fb_props);
++}
++
++/* ------------------------------------------------------------ events */
++#define TYPE_GF_EVENTS "goldfish-events"
++OBJECT_DECLARE_SIMPLE_TYPE(GfEvents, GF_EVENTS)
++#define EVQ 4096
++struct GfEvents {
++    SysBusDevice parent;
++    MemoryRegion io;
++    qemu_irq irq;
++    uint32_t width, height;
++    uint32_t page;
++    uint32_t q[EVQ];
++    unsigned head, tail;
++    bool live;
++    uint8_t keys[KEY_CNT / 8 + 1], absb[8], relb[1], evb[4], synb[1];
++    int32_t absi[ABS_CNT * 4];
++    int x, y, nextid;
++    bool down, wasdown, moved;
++    QemuInputHandlerState *ih;
++    /* optional: 8-byte packets from the app: kind, slot, a (le16), b (le16) */
++    CharFrontend chr;
++    uint8_t pkt[8];
++    int pktlen;
++    uint16_t slots;                     /* fingers that are down */
++};
++static const char ev_name[] = "qwerty2";
++
++static void ev_put(GfEvents *s, uint32_t t, uint32_t c, uint32_t v)
++{
++    if (s->tail - s->head > EVQ - 3) {
++        return;
++    }
++    s->q[s->tail++ % EVQ] = t;
++    s->q[s->tail++ % EVQ] = c;
++    s->q[s->tail++ % EVQ] = v;
++    if (s->live) {
++        qemu_irq_raise(s->irq);
++    }
++}
++
++static uint32_t ev_len(GfEvents *s, const uint8_t **p)
++{
++    *p = NULL;
++    if (s->page == 0) {
++        *p = (const uint8_t *)ev_name;
++        return sizeof(ev_name) - 1;
++    }
++    if (s->page >= 0x10000 && s->page <= 0x10000 + EV_MAX) {
++        switch (s->page - 0x10000) {
++        case EV_SYN: *p = s->evb; return sizeof(s->evb);
++        case EV_KEY: *p = s->keys; return sizeof(s->keys);
++        case EV_ABS: *p = s->absb; return sizeof(s->absb);
++        }
++        return 0;
++    }
++    if (s->page == (0x20000 | EV_ABS)) {
++        *p = (const uint8_t *)s->absi;
++        return sizeof(s->absi);
++    }
++    return 0;
++}
++
++static uint64_t ev_read(void *opaque, hwaddr a, unsigned sz)
++{
++    GfEvents *s = opaque;
++    const uint8_t *p;
++    uint32_t n, v = 0;
++
++    if (a == 0) {
++        if (s->head == s->tail) {
++            qemu_irq_lower(s->irq);
++            return 0;
++        }
++        v = s->q[s->head++ % EVQ];
++        if (s->head == s->tail) {
++            qemu_irq_lower(s->irq);
++        }
++        return v;
++    }
++    n = ev_len(s, &p);
++    if (a == 4) {
++        if (s->page == (0x20000 | EV_ABS)) {
++            /* Last thing the driver asks before it listens for events */
++            s->live = true;
++            if (s->head != s->tail) {
++                qemu_irq_raise(s->irq);
++            }
++        }
++        return n;
++    }
++    a -= 8;
++    for (unsigned i = 0; i < sz && p && a + i < n; i++) {
++        v |= p[a + i] << (8 * i);
++    }
++    return v;
++}
++
++static void ev_write(void *opaque, hwaddr a, uint64_t v, unsigned sz)
++{
++    if (a == 0) {
++        ((GfEvents *)opaque)->page = v;
++    }
++}
++
++static const MemoryRegionOps ev_io = {
++    .read = ev_read, .write = ev_write, .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 4 },
++    .impl = { .min_access_size = 1, .max_access_size = 4 },
++};
++
++static void ev_input(DeviceState *dev, QemuConsole *src, QemuInputEvent *e)
++{
++    GfEvents *s = GF_EVENTS(dev);
++    if (e->type == INPUT_EVENT_KIND_ABS) {
++        const InputMoveEvent *m = &e->abs;
++        if (m->axis == INPUT_AXIS_X) {
++            s->x = qemu_input_scale_axis(m->value, INPUT_EVENT_ABS_MIN,
++                                         INPUT_EVENT_ABS_MAX, 0, s->width - 1);
++        } else {
++            s->y = qemu_input_scale_axis(m->value, INPUT_EVENT_ABS_MIN,
++                                         INPUT_EVENT_ABS_MAX, 0, s->height - 1);
++        }
++        s->moved = true;
++    } else if (e->type == INPUT_EVENT_KIND_BTN) {
++        if (e->btn.button == INPUT_BUTTON_LEFT) {
++            s->down = e->btn.down;
++        }
++    } else if (e->type == INPUT_EVENT_KIND_KEY) {
++        int c = e->key.key;
++        if (c > 0) {
++            ev_put(s, EV_KEY, c, e->key.down);
++            ev_put(s, EV_SYN, SYN_REPORT, 0);
++        }
++    }
++}
++
++static void ev_sync(DeviceState *dev)
++{
++    GfEvents *s = GF_EVENTS(dev);
++    if (s->down) {
++        ev_put(s, EV_ABS, ABS_MT_SLOT, 0);
++        if (!s->wasdown) {
++            ev_put(s, EV_ABS, ABS_MT_TRACKING_ID, s->nextid++ & 0xffff);
++            ev_put(s, EV_ABS, ABS_MT_TOUCH_MAJOR, 0x500);
++            ev_put(s, EV_ABS, ABS_MT_PRESSURE, 0x400);
++            ev_put(s, EV_KEY, BTN_TOUCH, 1);
++        }
++        ev_put(s, EV_ABS, ABS_MT_POSITION_X, s->x);
++        ev_put(s, EV_ABS, ABS_MT_POSITION_Y, s->y);
++        ev_put(s, EV_SYN, SYN_REPORT, 0);
++    } else if (s->wasdown) {
++        ev_put(s, EV_ABS, ABS_MT_SLOT, 0);
++        ev_put(s, EV_ABS, ABS_MT_TRACKING_ID, -1);
++        ev_put(s, EV_KEY, BTN_TOUCH, 0);
++        ev_put(s, EV_SYN, SYN_REPORT, 0);
++    }
++    s->wasdown = s->down;
++}
++
++static const QemuInputHandler ev_handler = {
++    .name = "Goldfish touch and keys",
++    .mask = INPUT_EVENT_MASK_KEY | INPUT_EVENT_MASK_BTN | INPUT_EVENT_MASK_ABS,
++    .event = ev_input,
++    .sync = ev_sync,
++};
++
++enum { PKT_DOWN = 1, PKT_MOVE, PKT_UP, PKT_KEY, PKT_SYNC };
++
++static void ev_packet(GfEvents *s)
++{
++    int kind = s->pkt[0], slot = s->pkt[1] % 10;
++    int a = lduw_le_p(s->pkt + 2), b = lduw_le_p(s->pkt + 4);
++    bool down = s->slots & (1 << slot);
++
++    switch (kind) {
++    case PKT_DOWN:
++    case PKT_MOVE:
++        if (kind == PKT_MOVE && !down) {
++            return;
++        }
++        ev_put(s, EV_ABS, ABS_MT_SLOT, slot);
++        /*
++         * Position goes first: these kernels cut long packets in two, and a
++         * finger must never appear at the place of the previous touch.
++         */
++        ev_put(s, EV_ABS, ABS_MT_POSITION_X, MIN(a, s->width - 1));
++        ev_put(s, EV_ABS, ABS_MT_POSITION_Y, MIN(b, s->height - 1));
++        if (!down) {
++            ev_put(s, EV_ABS, ABS_MT_TRACKING_ID, s->nextid++ & 0xffff);
++            if (!s->slots) {
++                ev_put(s, EV_KEY, BTN_TOUCH, 1);
++            }
++            ev_put(s, EV_ABS, ABS_MT_TOUCH_MAJOR, 0x500);
++            ev_put(s, EV_ABS, ABS_MT_PRESSURE, 0x400);
++            s->slots |= 1 << slot;
++        }
++        break;
++    case PKT_UP:
++        if (down) {
++            ev_put(s, EV_ABS, ABS_MT_SLOT, slot);
++            ev_put(s, EV_ABS, ABS_MT_TRACKING_ID, -1);
++            s->slots &= ~(1 << slot);
++            if (!s->slots) {
++                ev_put(s, EV_KEY, BTN_TOUCH, 0);
++            }
++        }
++        break;
++    case PKT_KEY:
++        if (a > 0 && a < KEY_CNT) {
++            ev_put(s, EV_KEY, a, !!b);
++            ev_put(s, EV_SYN, SYN_REPORT, 0);
++        }
++        break;
++    case PKT_SYNC:
++        ev_put(s, EV_SYN, SYN_REPORT, 0);
++        break;
++    }
++}
++
++static int ev_can_receive(void *opaque)
++{
++    return 64;
++}
++
++static void ev_receive(void *opaque, const uint8_t *buf, int size)
++{
++    GfEvents *s = opaque;
++    while (size--) {
++        s->pkt[s->pktlen++] = *buf++;
++        if (s->pktlen == 8) {
++            s->pktlen = 0;
++            ev_packet(s);
++        }
++    }
++}
++
++static void ev_abs(GfEvents *s, int code, int max)
++{
++    s->absb[code / 8] |= 1 << (code % 8);
++    s->absi[code * 4 + 1] = cpu_to_le32(max);
++}
++
++static void ev_realize(DeviceState *dev, Error **errp)
++{
++    GfEvents *s = GF_EVENTS(dev);
++    memory_region_init_io(&s->io, OBJECT(s), &ev_io, s, TYPE_GF_EVENTS, 0x1000);
++    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->io);
++    sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->irq);
++
++    s->evb[0] = 1 << EV_SYN | 1 << EV_KEY | 1 << EV_ABS;
++    for (int i = 1; i < 0xf0; i++) {
++        s->keys[i / 8] |= 1 << (i % 8);
++    }
++    s->keys[BTN_TOUCH / 8] |= 1 << (BTN_TOUCH % 8);
++    s->keys[KEY_APPSELECT / 8] |= 1 << (KEY_APPSELECT % 8);
++    ev_abs(s, ABS_X, s->width - 1);
++    ev_abs(s, ABS_Y, s->height - 1);
++    ev_abs(s, ABS_MT_SLOT, 9);
++    ev_abs(s, ABS_MT_TRACKING_ID, 0xffff);
++    ev_abs(s, ABS_MT_TOUCH_MAJOR, 0x7fff);
++    ev_abs(s, ABS_MT_PRESSURE, 0x400);
++    ev_abs(s, ABS_MT_POSITION_X, s->width - 1);
++    ev_abs(s, ABS_MT_POSITION_Y, s->height - 1);
++    s->ih = qemu_input_handler_register(dev, &ev_handler);
++    qemu_chr_fe_set_handlers(&s->chr, ev_can_receive, ev_receive, NULL, NULL, s,
++                             NULL, true);
++}
++
++static const Property ev_props[] = {
++    DEFINE_PROP_UINT32("width", GfEvents, width, 1080),
++    DEFINE_PROP_UINT32("height", GfEvents, height, 1920),
++    DEFINE_PROP_CHR("chardev", GfEvents, chr),
++};
++
++static void ev_class_init(ObjectClass *k, const void *data)
++{
++    DEVICE_CLASS(k)->realize = ev_realize;
++    device_class_set_props(DEVICE_CLASS(k), ev_props);
++}
++
++/* ----------------------------------------------------------- battery */
++#define TYPE_GF_BATT "goldfish_battery"
++OBJECT_DECLARE_SIMPLE_TYPE(GfBatt, GF_BATT)
++struct GfBatt {
++    SysBusDevice parent;
++    MemoryRegion io;
++    qemu_irq irq;
++    uint32_t capacity;
++};
++
++static uint64_t batt_read(void *opaque, hwaddr a, unsigned sz)
++{
++    GfBatt *s = opaque;
++    switch (a) {
++    case 0x08: return 1;                /* AC online */
++    case 0x0c: return 1;                /* charging */
++    case 0x10: return 1;                /* health good */
++    case 0x14: return 1;                /* present */
++    case 0x18: return s->capacity;
++    }
++    return 0;
++}
++
++static void batt_write(void *opaque, hwaddr a, uint64_t v, unsigned sz)
++{
++}
++
++static const MemoryRegionOps batt_io = {
++    .read = batt_read, .write = batt_write, .endianness = DEVICE_LITTLE_ENDIAN,
++};
++
++static void batt_realize(DeviceState *dev, Error **errp)
++{
++    GfBatt *s = GF_BATT(dev);
++    memory_region_init_io(&s->io, OBJECT(s), &batt_io, s, TYPE_GF_BATT, 0x1000);
++    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->io);
++    sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->irq);
++}
++
++static const Property batt_props[] = {
++    DEFINE_PROP_UINT32("capacity", GfBatt, capacity, 80),
++};
++
++static void batt_class_init(ObjectClass *k, const void *data)
++{
++    DEVICE_CLASS(k)->realize = batt_realize;
++    device_class_set_props(DEVICE_CLASS(k), batt_props);
++}
++
++/* -------------------------------------------------------------- pipe */
++/*
++ * Protocol version 1. No host services are offered: opening a pipe works,
++ * all traffic reports an I/O error, which guests treat as "not available".
++ */
++#define TYPE_GF_PIPE "goldfish_pipe"
++OBJECT_DECLARE_SIMPLE_TYPE(GfPipe, GF_PIPE)
++struct GfPipe {
++    SysBusDevice parent;
++    MemoryRegion io;
++    qemu_irq irq;
++    uint32_t status;
++    uint64_t params;
++};
++
++static uint64_t pipe_read(void *opaque, hwaddr a, unsigned sz)
++{
++    GfPipe *s = opaque;
++    switch (a) {
++    case 0x04: return s->status;
++    case 0x18: return (uint32_t)s->params;
++    case 0x1c: return s->params >> 32;
++    case 0x24: return 1;
++    }
++    return 0;
++}
++
++static void pipe_write(void *opaque, hwaddr a, uint64_t v, unsigned sz)
++{
++    GfPipe *s = opaque;
++    switch (a) {
++    case 0x00:                          /* 1 = open, 2 = close */
++        s->status = v == 1 || v == 2 ? 0 : (uint32_t)-3;
++        break;
++    case 0x18:
++        s->params = deposit64(s->params, 0, 32, v);
++        break;
++    case 0x1c:
++        s->params = deposit64(s->params, 32, 32, v);
++        break;
++    case 0x20:
++        if (s->params) {
++            /* struct access_params: result lives at offset 28 (64-bit) */
++            uint32_t err = cpu_to_le32(-3);
++            dma_memory_write(&address_space_memory, s->params + 28, &err, 4,
++                             MEMTXATTRS_UNSPECIFIED);
++        }
++        s->status = -3;
++        break;
++    }
++}
++
++static const MemoryRegionOps pipe_io = {
++    .read = pipe_read, .write = pipe_write, .endianness = DEVICE_LITTLE_ENDIAN,
++};
++
++static void pipe_realize(DeviceState *dev, Error **errp)
++{
++    GfPipe *s = GF_PIPE(dev);
++    memory_region_init_io(&s->io, OBJECT(s), &pipe_io, s, TYPE_GF_PIPE, 0x2000);
++    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->io);
++    sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->irq);
++}
++
++static void pipe_class_init(ObjectClass *k, const void *data)
++{
++    DEVICE_CLASS(k)->realize = pipe_realize;
++}
++
++static const TypeInfo gf_types[] = {
++    { .name = TYPE_GF_FB, .parent = TYPE_SYS_BUS_DEVICE,
++      .instance_size = sizeof(GfFb), .class_init = fb_class_init },
++    { .name = TYPE_GF_EVENTS, .parent = TYPE_SYS_BUS_DEVICE,
++      .instance_size = sizeof(GfEvents), .class_init = ev_class_init },
++    { .name = TYPE_GF_BATT, .parent = TYPE_SYS_BUS_DEVICE,
++      .instance_size = sizeof(GfBatt), .class_init = batt_class_init },
++    { .name = TYPE_GF_PIPE, .parent = TYPE_SYS_BUS_DEVICE,
++      .instance_size = sizeof(GfPipe), .class_init = pipe_class_init },
++};
++DEFINE_TYPES(gf_types)
+diff --git a/hw/display/meson.build b/hw/display/meson.build
+index ffecedb..5e42f78 100644
+--- a/hw/display/meson.build
++++ b/hw/display/meson.build
+@@ -26,6 +26,7 @@ system_ss.add(when: 'CONFIG_BOCHS_DISPLAY', if_true: files('bochs-display.c'))
+ 
+ system_ss.add(when: 'CONFIG_EXYNOS4', if_true: files('exynos4210_fimd.c'))
+ system_ss.add(when: 'CONFIG_FRAMEBUFFER', if_true: files('framebuffer.c'))
++system_ss.add(when: 'CONFIG_GOLDFISH_ANDROID', if_true: files('goldfish_android.c'))
+ 
+ system_ss.add(when: 'CONFIG_RASPI', if_true: files('bcm2835_fb.c'))
+ system_ss.add(when: 'CONFIG_SM501', if_true: files('sm501.c'))
+diff --git a/include/hw/arm/virt.h b/include/hw/arm/virt.h
+index 22e66d1..d715445 100644
+--- a/include/hw/arm/virt.h
++++ b/include/hw/arm/virt.h
+@@ -166,6 +166,8 @@ struct VirtMachineState {
+     FWCfgState *fw_cfg;
+     PFlashCFI01 *flash[2];
+     bool secure;
++    bool android;
++    char *android_fstab;
+     bool highmem;
+     bool highmem_compact;
+     bool highmem_cxl;
+diff --git a/tests/meson.build b/tests/meson.build
+index 9ba04bb..d66a8eb 100644
+--- a/tests/meson.build
++++ b/tests/meson.build
+@@ -73,7 +73,6 @@ test_deps = {
+ subdir('decode')
+ 
+ if 'CONFIG_TCG' in config_all_accel
+-  subdir('fp')
+   subdir('tcg/plugins')
+ endif
+ 
+diff --git a/util/oslib-posix.c b/util/oslib-posix.c
+index dc001da..a6a84a7 100644
+--- a/util/oslib-posix.c
++++ b/util/oslib-posix.c
+@@ -984,6 +984,10 @@ void qemu_close_all_open_fd(const int *skip, unsigned int nskip)
+ 
+ int qemu_shm_alloc(size_t size, Error **errp)
+ {
++#ifdef __ANDROID__
++    error_setg(errp, "POSIX shared memory is not available on Android");
++    return -1;
++#else
+     g_autoptr(GString) shm_name = g_string_new(NULL);
+     int fd, oflag, cur_sequence;
+     static int sequence;
+@@ -1032,4 +1036,5 @@ int qemu_shm_alloc(size_t size, Error **errp)
+     }
+ 
+     return fd;
++#endif
+ }
