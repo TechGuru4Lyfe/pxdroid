@@ -19,6 +19,18 @@
     <string name="k_power">Power</string>
     <string name="k_down">Vol −</string>
     <string name="k_up">Vol +</string>
-    <string name="k_close">Close</string>
     <string name="close_ask">Turn off the virtual phone? What you did in it is kept.</string>
+    <string name="k_more">More</string>
+    <string name="m_call">Pretend incoming call</string>
+    <string name="m_sms">Pretend incoming SMS</string>
+    <string name="m_close">Turn off virtual phone</string>
+    <string name="from">Number</string>
+    <string name="text">Message (up to 70 letters)</string>
+    <string name="pretend">This happens only inside the virtual phone. Nothing is sent to a real network.</string>
+    <string name="send">Send</string>
+    <string name="dialed">The virtual phone is calling %1$s. It only pretends: nobody is on the other end.</string>
+    <string name="texted">The virtual phone wrote a message to %1$s. It only pretends: nothing was sent.</string>
+    <string name="real_call">Call with real phone</string>
+    <string name="real_sms">Open on real phone</string>
+    <string name="stay">OK</string>
 </resources>

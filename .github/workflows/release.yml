@@ -21,7 +21,10 @@ jobs:
           set +o pipefail
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358" > /dev/null
       - name: Build engine
-        run: ANDROID_NDK="$ANDROID_HOME/ndk/28.2.13676358" engine/build.sh
+        run: |
+          export ANDROID_NDK="$ANDROID_HOME/ndk/28.2.13676358"
+          engine/build.sh
+          guest/build.sh
       - name: Pack engine source
         run: >
           tar -C engine/work --exclude=.git --exclude=glib/b --exclude=pcre2/b --exclude=libffi/aarch64-unknown-linux-android

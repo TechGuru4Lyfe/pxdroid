@@ -18,6 +18,18 @@
     <string name="k_power">Güç</string>
     <string name="k_down">Ses −</string>
     <string name="k_up">Ses +</string>
-    <string name="k_close">Kapat</string>
     <string name="close_ask">Sanal telefon kapatılsın mı? İçinde yaptıkların kalır.</string>
+    <string name="k_more">Diğer</string>
+    <string name="m_call">Gelen arama taklidi</string>
+    <string name="m_sms">Gelen SMS taklidi</string>
+    <string name="m_close">Sanal telefonu kapat</string>
+    <string name="from">Numara</string>
+    <string name="text">Mesaj (en çok 70 harf)</string>
+    <string name="pretend">Yalnızca sanal telefonun içinde olur. Gerçek şebekeye bir şey gönderilmez.</string>
+    <string name="send">Gönder</string>
+    <string name="dialed">Sanal telefon %1$s numarasını arıyor. Bu yalnızca bir taklit, karşıda kimse yok.</string>
+    <string name="texted">Sanal telefon %1$s numarasına mesaj yazdı. Bu yalnızca bir taklit, mesaj gönderilmedi.</string>
+    <string name="real_call">Gerçek telefonla ara</string>
+    <string name="real_sms">Gerçek telefonda aç</string>
+    <string name="stay">Tamam</string>
 </resources>

@@ -3,13 +3,17 @@ package io.github.techguru4lyfe.pxdroid;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
+import android.content.Intent;
 import android.graphics.Color;
 import android.graphics.Insets;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.content.res.ColorStateList;
 import android.os.Build;
+import android.net.Uri;
 import android.os.Bundle;
+import android.text.InputType;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
@@ -17,6 +21,7 @@ import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
@@ -24,14 +29,17 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.window.OnBackInvokedDispatcher;
 import java.io.File;
+import java.util.HashSet;
+import java.util.Set;
 
-public final class MainActivity extends Activity {
+public final class MainActivity extends Activity implements Link.Listener {
     private static final int BG = 0xff101418, CARD = 0xff1b2228, INK = 0xffeef1f4, DIM = 0xffa3adb6, ACCENT = 0xff9fd0b4;
 
     private FrameLayout root;
     private Engine engine;
     private ScreenView screen;
     private boolean resumed, busy;
+    private final Set<String> asked = new HashSet<>();
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
@@ -183,7 +191,8 @@ public final class MainActivity extends Activity {
         ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         bar.setIndeterminate(true);
         waiting(m, bar).setText(R.string.starting);
-        Engine e = new Engine(this, m);
+        asked.clear();
+        Engine e = new Engine(this, m, this);
         engine = e;
         new Thread(() -> {
             try {
@@ -204,10 +213,9 @@ public final class MainActivity extends Activity {
         keys.addView(hold(R.string.k_power, Engine.KEY_POWER), cell());
         keys.addView(hold(R.string.k_down, Engine.KEY_VOLUME_DOWN), cell());
         keys.addView(hold(R.string.k_up, Engine.KEY_VOLUME_UP), cell());
-        TextView off = button(R.string.k_close);
-        off.setOnClickListener(v -> new AlertDialog.Builder(this).setMessage(R.string.close_ask).setNegativeButton(android.R.string.cancel, null)
-                .setPositiveButton(R.string.k_close, (d, i) -> close()).show());
-        keys.addView(off, cell());
+        TextView more = button(R.string.k_more);
+        more.setOnClickListener(v -> more());
+        keys.addView(more, cell());
         l.addView(keys, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(52)));
         root.addView(l, 0);
         screen.onFirstFrame = () -> { root.removeView(wait); root.setBackgroundColor(Color.BLACK); bars(false); };
@@ -216,6 +224,66 @@ public final class MainActivity extends Activity {
         wait.setBackgroundColor(BG);
         screen.setRunning(resumed);
         e.pause(!resumed);
+    }
+
+    private void more() {
+        String[] items = {getString(R.string.m_call), getString(R.string.m_sms), getString(R.string.m_close)};
+        new AlertDialog.Builder(this).setItems(items, (d, i) -> {
+            if (i == 0) ask(false); else if (i == 1) ask(true);
+            else new AlertDialog.Builder(this).setMessage(R.string.close_ask).setNegativeButton(android.R.string.cancel, null)
+                    .setPositiveButton(R.string.m_close, (x, y) -> close()).show();
+        }).show();
+    }
+
+    /** A pretend call or message from outside. */
+    private void ask(boolean sms) {
+        LinearLayout l = new LinearLayout(this);
+        l.setOrientation(LinearLayout.VERTICAL);
+        l.setPadding(dp(20), dp(8), dp(20), 0);
+        EditText number = new EditText(this), text = new EditText(this);
+        number.setInputType(InputType.TYPE_CLASS_PHONE);
+        number.setHint(R.string.from);
+        number.setText("+14155550123");
+        l.addView(number);
+        text.setHint(R.string.text);
+        if (sms) l.addView(text);
+        new AlertDialog.Builder(this).setTitle(sms ? R.string.m_sms : R.string.m_call).setMessage(R.string.pretend).setView(l).setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.send, (d, i) -> {
+                    Link k = engine == null ? null : engine.link;
+                    String n = number.getText().toString().replaceAll("[^0-9+*#]", ""), t = text.getText().toString().trim();
+                    if (n.length() > 20) n = n.substring(0, 20);
+                    if (t.length() > 70) t = t.substring(0, 70);
+                    if (k == null || n.isEmpty()) return;
+                    if (!sms) k.call(n); else if (!t.isEmpty()) k.sms(n, t);
+                }).show();
+    }
+
+    /* what the guest does towards the outside: only pretended inside, so offer the real thing */
+    @Override public void dialed(String number) {
+        offer(getString(R.string.dialed, number), new Intent(Intent.ACTION_DIAL, Uri.fromParts("tel", number, null)), R.string.real_call);
+    }
+
+    @Override public void message(String number, String text) {
+        offer(getString(R.string.texted, number), new Intent(Intent.ACTION_SENDTO, Uri.fromParts("smsto", number, null)).putExtra("sms_body", text), R.string.real_sms);
+    }
+
+    private void offer(String what, Intent real, int button) {
+        runOnUiThread(() -> {
+            if (engine == null || isFinishing()) return;
+            new AlertDialog.Builder(this).setMessage(what).setNegativeButton(R.string.stay, null).setPositiveButton(button, (d, i) -> {
+                if (engine != null && engine.link != null) engine.link.hangUp();
+                try { startActivity(real); } catch (ActivityNotFoundException ignored) { }
+            }).show();
+        });
+    }
+
+    /** Asked for only when something in the guest really uses it, once per start. */
+    @Override public void needs(String permission) {
+        runOnUiThread(() -> { if (engine != null && asked.add(permission)) requestPermissions(new String[]{permission}, 1); });
+    }
+
+    @Override public void onRequestPermissionsResult(int code, String[] p, int[] r) {
+        if (engine != null && engine.link != null) engine.link.permissionsChanged();
     }
 
     private LinearLayout.LayoutParams cell() {
