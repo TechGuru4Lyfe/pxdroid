@@ -2,7 +2,7 @@
 # pxdroid'i GitHub'a yükler: depo, imza anahtarı, kod ve APK'yı derleyen sürüm etiketi. Yeniden çalıştırmak güvenlidir.
 set -euo pipefail
 cd "$(dirname "$0")"
-VER=v0.2
+VER=v0.3
 OWNER="${PX_OWNER:-TechGuru4Lyfe}"; REPO="$OWNER/pxdroid"
 for c in git gh openssl base64; do command -v "$c" >/dev/null || { echo "Eksik program: $c  (sudo apt install $c)"; exit 1; }; done
 gh auth status >/dev/null 2>&1 || { echo "Önce giriş yap: gh auth login"; exit 1; }
@@ -22,11 +22,11 @@ gh auth setup-git
 
 [[ -d .git ]] || git init -q -b main
 git config user.name TechGuru4Lyfe; git config user.email "$MAIL"
-chmod +x gradlew engine/build.sh publish.sh
+chmod +x gradlew engine/build.sh gl/build.sh guest/patience/build.sh publish.sh
 git add -A
 git diff --cached --quiet || git commit -qm "pxdroid ${VER#v}"
 
-gh repo view "$REPO" >/dev/null 2>&1 || gh repo create "$REPO" --public --description "The original Pixel (Android 7.1) in an ordinary Android app. No root."
+gh repo view "$REPO" >/dev/null 2>&1 || gh repo create "$REPO" --public --description "The Qualcomm Pixels, from the first Pixel to the 5a, in an ordinary Android app. No root."
 git remote get-url origin >/dev/null 2>&1 || git remote add origin "https://github.com/$REPO.git"
 
 DIR="${PX_KEY_DIR:-$HOME/pxdroid-anahtar}"; KEY="$DIR/pxdroid.p12"; PASS="$DIR/parola.txt"

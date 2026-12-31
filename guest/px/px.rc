@@ -1,0 +1,17 @@
+# pxdroid's own startup additions for Android 8.0 and newer; Google's files stay as they are.
+on early-init
+    mount none /odm/etc/px.fstab /vendor/etc/fstab.ranchu bind
+
+on post-fs-data
+    exec - root root -- /system/bin/date -u ${ro.kernel.pxtime}
+
+on property:init.svc.zygote=running
+    start pxsetup
+
+service pxsetup /system/bin/sh /odm/etc/px.sh
+    class late_start
+    user root
+    group root
+    seclabel u:r:su:s0
+    disabled
+    oneshot

@@ -48,11 +48,11 @@ final class Installer {
         }, 1 << 18))) {
             for (ZipEntry e; (e = z.getNextEntry()) != null; ) {
                 String name = e.getName().substring(e.getName().lastIndexOf('/') + 1);
-                if (name.equals("system.img") || name.equals("ramdisk.img") || name.equals("kernel-ranchu"))
+                if (java.util.Arrays.asList(im.files()).contains(name))
                     sparse(z, new File(dir, name), () -> p.at(2, (int) (in[0] * 100 / im.size)));
             }
         }
-        for (String f : new String[]{"system.img", "ramdisk.img", "kernel-ranchu"})
+        for (String f : im.files())
             if (!new File(dir, f).exists()) throw new IOException(f + " missing");
         new File(dir, "done").createNewFile();
         zip.delete();

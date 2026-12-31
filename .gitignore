@@ -7,3 +7,4 @@ local.properties
 *.img
 app/src/main/jniLibs/
 engine/work/
+gl/work

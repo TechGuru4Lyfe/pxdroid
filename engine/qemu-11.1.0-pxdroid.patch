@@ -1,3 +1,83 @@
+diff --git a/audio/noaudio.c b/audio/noaudio.c
+index ea6a78c..f9af389 100644
+--- a/audio/noaudio.c
++++ b/audio/noaudio.c
+@@ -28,6 +28,7 @@
+ #include "qom/object.h"
+ 
+ #include "audio_int.h"
++#include "hw/misc/pxdroid.h"
+ 
+ #define TYPE_AUDIO_NONE "audio-none"
+ OBJECT_DECLARE_SIMPLE_TYPE(AudioNone, AUDIO_NONE)
+@@ -49,7 +50,13 @@ typedef struct NoVoiceIn {
+ static size_t no_write(HWVoiceOut *hw, void *buf, size_t len)
+ {
+     NoVoiceOut *no = (NoVoiceOut *) hw;
+-    return audio_rate_get_bytes(&no->rate, &hw->info, len);
++    size_t n = audio_rate_get_bytes(&no->rate, &hw->info, len);
++
++    /* pxdroid: the app plays it (fixed to 44100 Hz stereo s16) */
++    if (n && hw->info.freq == 44100 && hw->info.bytes_per_frame == 4) {
++        pxdroid_send(PX_PCM, buf, n);
++    }
++    return n;
+ }
+ 
+ static int no_init_out(HWVoiceOut *hw, struct audsettings *as)
+@@ -76,6 +83,24 @@ static void no_enable_out(HWVoiceOut *hw, bool enable)
+     }
+ }
+ 
++/* pxdroid: what the phone's microphone heard, 8000 Hz mono s16 */
++static uint8_t px_mic[16000];
++static unsigned px_mic_at, px_mic_n;
++static bool px_mic_on;
++
++bool pxdroid_mic_in(const uint8_t *d, size_t n)
++{
++    for (; px_mic_on && n; n--) {
++        px_mic[(px_mic_at + px_mic_n) % sizeof(px_mic)] = *d++;
++        if (px_mic_n < sizeof(px_mic)) {
++            px_mic_n++;
++        } else {
++            px_mic_at = (px_mic_at + 1) % sizeof(px_mic);
++        }
++    }
++    return px_mic_on;
++}
++
+ static int no_init_in(HWVoiceIn *hw, struct audsettings *as)
+ {
+     NoVoiceIn *no = (NoVoiceIn *) hw;
+@@ -97,6 +122,14 @@ static size_t no_read(HWVoiceIn *hw, void *buf, size_t size)
+     int64_t bytes = audio_rate_get_bytes(&no->rate, &hw->info, size);
+ 
+     audio_pcm_info_clear_buf(&hw->info, buf, bytes / hw->info.bytes_per_frame);
++    if (hw->info.freq == 8000 && hw->info.bytes_per_frame == 2) {
++        unsigned n = MIN(bytes, px_mic_n) & ~1u;
++        for (unsigned i = 0; i < n; i++) {
++            ((uint8_t *)buf)[i] = px_mic[(px_mic_at + i) % sizeof(px_mic)];
++        }
++        px_mic_at = (px_mic_at + n) % sizeof(px_mic);
++        px_mic_n -= n;
++    }
+     return bytes;
+ }
+ 
+@@ -107,6 +140,12 @@ static void no_enable_in(HWVoiceIn *hw, bool enable)
+     if (enable) {
+         audio_rate_start(&no->rate);
+     }
++    if (px_mic_on != enable) {
++        uint8_t b = enable;
++        px_mic_on = enable;
++        px_mic_at = px_mic_n = 0;
++        pxdroid_send(PX_MIC, &b, 1);
++    }
+ }
+ 
+ static void audio_none_class_init(ObjectClass *klass, const void *data)
 diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
 index 82e0bc2..797ed16 100644
 --- a/hw/arm/Kconfig
@@ -157,10 +237,10 @@ index b3593fe..5737a65 100644
 +    select FRAMEBUFFER
 diff --git a/hw/display/goldfish_android.c b/hw/display/goldfish_android.c
 new file mode 100644
-index 0000000..40a2036
+index 0000000..edd5c42
 --- /dev/null
 +++ b/hw/display/goldfish_android.c
-@@ -0,0 +1,576 @@
+@@ -0,0 +1,629 @@
 +/*
 + * Goldfish devices needed by Android "ranchu" kernels on the virt board:
 + * framebuffer, multi-touch/keypad events and battery.
@@ -420,6 +500,7 @@ index 0000000..40a2036
 +    QemuInputHandlerState *ih;
 +    /* optional: 8-byte packets from the app: kind, slot, a (le16), b (le16) */
 +    CharFrontend chr;
++    bool virtio;                        /* pass touches to virtio-input */
 +    uint8_t pkt[8];
 +    int pktlen;
 +    uint16_t slots;                     /* fingers that are down */
@@ -618,6 +699,53 @@ index 0000000..40a2036
 +    }
 +}
 +
++/* Android 10 and 11 have no driver for this device: use virtio-input */
++static void virtio_packet(GfEvents *s)
++{
++    int kind = s->pkt[0], slot = s->pkt[1] % 10;
++    int a = lduw_le_p(s->pkt + 2), b = lduw_le_p(s->pkt + 4);
++    bool down = s->slots & (1 << slot);
++
++    switch (kind) {
++    case PKT_DOWN:
++    case PKT_MOVE:
++        if (kind == PKT_MOVE && !down) {
++            return;
++        }
++        if (!down) {
++            s->slots |= 1 << slot;
++            if (s->slots == 1 << slot) {
++                qemu_input_queue_btn(NULL, INPUT_BUTTON_TOUCH, true);
++            }
++            qemu_input_queue_mtt(NULL, INPUT_MULTI_TOUCH_TYPE_BEGIN, slot, slot);
++        } else {
++            qemu_input_queue_mtt(NULL, INPUT_MULTI_TOUCH_TYPE_UPDATE, slot,
++                                 slot);
++        }
++        qemu_input_queue_mtt_abs(NULL, INPUT_AXIS_X, a, 0, 0x7fff, slot, slot);
++        qemu_input_queue_mtt_abs(NULL, INPUT_AXIS_Y, b, 0, 0x7fff, slot, slot);
++        break;
++    case PKT_UP:
++        if (down) {
++            s->slots &= ~(1 << slot);
++            if (!s->slots) {
++                qemu_input_queue_btn(NULL, INPUT_BUTTON_TOUCH, false);
++            }
++            qemu_input_queue_mtt(NULL, INPUT_MULTI_TOUCH_TYPE_END, slot, -1);
++        }
++        break;
++    case PKT_KEY:
++        if (a > 0 && a < KEY_CNT) {
++            qemu_input_event_send_key_linux(NULL, a, !!b);
++            qemu_input_event_sync();
++        }
++        break;
++    case PKT_SYNC:
++        qemu_input_event_sync();
++        break;
++    }
++}
++
 +static int ev_can_receive(void *opaque)
 +{
 +    return 64;
@@ -630,7 +758,11 @@ index 0000000..40a2036
 +        s->pkt[s->pktlen++] = *buf++;
 +        if (s->pktlen == 8) {
 +            s->pktlen = 0;
-+            ev_packet(s);
++            if (s->virtio) {
++                virtio_packet(s);
++            } else {
++                ev_packet(s);
++            }
 +        }
 +    }
 +}
@@ -671,6 +803,7 @@ index 0000000..40a2036
 +    DEFINE_PROP_UINT32("width", GfEvents, width, 1080),
 +    DEFINE_PROP_UINT32("height", GfEvents, height, 1920),
 +    DEFINE_PROP_CHR("chardev", GfEvents, chr),
++    DEFINE_PROP_BOOL("virtio", GfEvents, virtio, false),
 +};
 +
 +static void ev_class_init(ObjectClass *k, const void *data)
@@ -749,8 +882,30 @@ index ffecedb..5e42f78 100644
  
  system_ss.add(when: 'CONFIG_RASPI', if_true: files('bcm2835_fb.c'))
  system_ss.add(when: 'CONFIG_SM501', if_true: files('sm501.c'))
+diff --git a/hw/input/virtio-input-hid.c b/hw/input/virtio-input-hid.c
+index 1019d6b..4c2e9b9 100644
+--- a/hw/input/virtio-input-hid.c
++++ b/hw/input/virtio-input-hid.c
+@@ -303,8 +303,15 @@ static void virtio_keyboard_init(Object *obj)
+      *
+      * Stop before KEY_REPLY for migration compatibility.
+      */
+-    for (i = KEY_ESC; i < KEY_REPLY; i++) {
+-        ext.u.bitmap[i / 8] |= (1 << (i % 8));
++    /*
++     * pxdroid: only the buttons a phone has. With a whole keyboard Android
++     * would hide its on-screen one.
++     */
++    static const uint8_t keys[] = {
++        KEY_VOLUMEDOWN, KEY_VOLUMEUP, KEY_POWER, KEY_BACK, KEY_HOMEPAGE
++    };
++    for (i = 0; i < ARRAY_SIZE(keys); i++) {
++        ext.u.bitmap[keys[i] / 8] |= (1 << (keys[i] % 8));
+     }
+ 
+     virtio_input_add_config(vinput, &ext);
 diff --git a/hw/misc/meson.build b/hw/misc/meson.build
-index 23265f6..db37491 100644
+index 23265f6..01cfe31 100644
 --- a/hw/misc/meson.build
 +++ b/hw/misc/meson.build
 @@ -168,3 +168,5 @@ system_ss.add(when: 'CONFIG_SBSA_REF', if_true: files('sbsa_ec.c'))
@@ -758,13 +913,13 @@ index 23265f6..db37491 100644
  # HPPA devices
  system_ss.add(when: 'CONFIG_LASI', if_true: files('lasi.c'))
 +
-+system_ss.add(when: 'CONFIG_GOLDFISH_ANDROID', if_true: files('pxdroid_io.c', 'pxdroid_nat.c'))
++system_ss.add(when: 'CONFIG_GOLDFISH_ANDROID', if_true: files('pxdroid_io.c', 'pxdroid_nat.c', 'pxdroid_as.c'))
 diff --git a/hw/misc/pxdroid.h b/hw/misc/pxdroid.h
 new file mode 100644
-index 0000000..c02079f
+index 0000000..4faee82
 --- /dev/null
 +++ b/hw/misc/pxdroid.h
-@@ -0,0 +1,29 @@
+@@ -0,0 +1,39 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +#ifndef HW_MISC_PXDROID_H
 +#define HW_MISC_PXDROID_H
@@ -793,13 +948,369 @@ index 0000000..c02079f
 +void pxdroid_send(int type, const void *data, size_t len);
 +void pxdroid_net_init(void);
 +
++/* true while a sound card of the audio layer records */
++bool pxdroid_mic_in(const uint8_t *d, size_t n);
++
++/* memory shared with the guest by the goldfish address space card, or NULL */
++void *pxdroid_as_ptr(uint64_t off, size_t n);
++
++/* the same as a file, or -1; base is where the guest sees it, 0 if nowhere */
++#define PXDROID_AS_AREA (1ull << 30)
++int pxdroid_as_fd(uint64_t *base);
++
 +#endif
+diff --git a/hw/misc/pxdroid_as.c b/hw/misc/pxdroid_as.c
+new file mode 100644
+index 0000000..aec3b55
+--- /dev/null
++++ b/hw/misc/pxdroid_as.c
+@@ -0,0 +1,340 @@
++/*
++ * pxdroid: the goldfish address space PCI card, taken from tiramidroid. It
++ * hands out memory that several guest processes can map.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include "qemu/module.h"
++#include "qemu/bswap.h"
++#include "qapi/error.h"
++#include "hw/pci/pci_device.h"
++#include "system/address-spaces.h"
++#include "system/dma.h"
++#include <sys/mman.h>
++#include <dlfcn.h>
++#include <sys/syscall.h>
++#include "pxdroid.h"
++
++static bool px_debug;
++
++/* ------------------------------------------------- goldfish address space */
++#define TYPE_GF_AS "goldfish-address-space"
++OBJECT_DECLARE_SIMPLE_TYPE(GfAs, GF_AS)
++#define AS_AREA PXDROID_AS_AREA
++
++typedef struct { uint64_t off, size; } Block;
++typedef struct {
++    uint32_t handle;
++    uint64_t ping;                      /* guest address of the message page */
++    uint64_t type;
++    GArray *shared;                     /* offsets this handle allocated */
++} Client;
++
++struct GfAs {
++    PCIDevice parent;
++    MemoryRegion io, area;
++    uint32_t reg[16];
++    GArray *blocks;                     /* sorted by offset */
++    GPtrArray *clients;
++    uint32_t nexthandle;
++};
++
++enum { AS_COMMAND, AS_STATUS, AS_PAGE, AS_SIZE_L, AS_SIZE_H, AS_OFF_L, AS_OFF_H,
++       AS_PING, AS_INFO_L, AS_INFO_H, AS_HANDLE, AS_PHYS_L, AS_PHYS_H };
++enum { AS_ALLOC = 1, AS_FREE, AS_GEN_HANDLE, AS_DESTROY_HANDLE, AS_TELL_INFO };
++
++static bool as_alloc(GfAs *s, uint64_t size, uint64_t *off)
++{
++    uint64_t at = 0;
++    Block b;
++    guint i;
++
++    size = ROUND_UP(MAX(size, 1), 4096);
++    for (i = 0; i < s->blocks->len; i++) {
++        Block *k = &g_array_index(s->blocks, Block, i);
++        if (k->off - at >= size) {
++            break;
++        }
++        at = k->off + k->size;
++    }
++    if (at + size > AS_AREA) {
++        return false;
++    }
++    b.off = at;
++    b.size = size;
++    g_array_insert_val(s->blocks, i, b);
++    *off = at;
++    return true;
++}
++
++static bool as_free(GfAs *s, uint64_t off)
++{
++    for (guint i = 0; i < s->blocks->len; i++) {
++        Block *k = &g_array_index(s->blocks, Block, i);
++        if (k->off == off) {
++            void *m = memory_region_get_ram_ptr(&s->area) + off;
++            /* give the memory back to the phone */
++            uintptr_t pg = qemu_real_host_page_size();
++            uintptr_t a = ROUND_UP((uintptr_t)m, pg);
++            uintptr_t e = ROUND_DOWN((uintptr_t)m + k->size, pg);
++            if (e > a) {
++                madvise((void *)a, e - a, MADV_REMOVE);
++            }
++            g_array_remove_index(s->blocks, i);
++            return true;
++        }
++    }
++    return false;
++}
++
++static Client *as_client(GfAs *s, uint32_t h)
++{
++    for (guint i = 0; i < s->clients->len; i++) {
++        Client *c = g_ptr_array_index(s->clients, i);
++        if (c->handle == h) {
++            return c;
++        }
++    }
++    return NULL;
++}
++
++/* u64 offset, u64 size, u64 metadata, u32 version, wait_fd, flags, direction */
++static void as_ping(GfAs *s, uint32_t handle)
++{
++    Client *c = as_client(s, handle);
++    uint8_t b[24];
++    uint64_t off, size, meta;
++
++    if (!c || !c->ping) {
++        return;
++    }
++    dma_memory_read(&address_space_memory, c->ping, b, sizeof(b),
++                    MEMTXATTRS_UNSPECIFIED);
++    off = ldq_le_p(b);
++    size = ldq_le_p(b + 8);
++    meta = ldq_le_p(b + 16);
++    if (px_debug) {
++        fprintf(stderr, "as: ping %u type %" PRIu64 " off %" PRIx64 " size %"
++                PRIx64 " meta %" PRIu64 "\n", handle, c->type, off, size, meta);
++    }
++    if (!c->type) {                     /* the first one names the service */
++        c->type = meta;
++        meta = c->type == 5 || c->type == 6 ? 0 : -1;
++    } else if (c->type == 6) {         /* memory that processes can share */
++        switch (meta) {
++        case 1:
++            if (as_alloc(s, size, &off)) {
++                g_array_append_val(c->shared, off);
++                size = ROUND_UP(size, 4096);
++                meta = 0;
++            } else {
++                meta = -1;
++            }
++            break;
++        case 2:
++            meta = -1;
++            for (guint i = 0; i < c->shared->len; i++) {
++                if (g_array_index(c->shared, uint64_t, i) == off) {
++                    g_array_remove_index_fast(c->shared, i);
++                    as_free(s, off);
++                    meta = 0;
++                    break;
++                }
++            }
++            break;
++        case 3:
++            meta = 0;
++            break;
++        default:
++            meta = -1;
++        }
++    } else {
++        meta = 0;                       /* the card's memory is always there */
++    }
++    stq_le_p(b, off);
++    stq_le_p(b + 8, size);
++    stq_le_p(b + 16, meta);
++    dma_memory_write(&address_space_memory, c->ping, b, sizeof(b),
++                     MEMTXATTRS_UNSPECIFIED);
++}
++
++static void as_command(GfAs *s, uint32_t cmd)
++{
++    uint64_t v;
++    Client *c;
++
++    s->reg[AS_STATUS] = 0;
++    switch (cmd) {
++    case AS_ALLOC:
++        v = s->reg[AS_SIZE_L] | (uint64_t)s->reg[AS_SIZE_H] << 32;
++        if (as_alloc(s, v, &v)) {
++            s->reg[AS_OFF_L] = v;
++            s->reg[AS_OFF_H] = v >> 32;
++            /* the driver compares mappings with this, so whole pages */
++            v = s->reg[AS_SIZE_L] | (uint64_t)s->reg[AS_SIZE_H] << 32;
++            v = ROUND_UP(v, 4096);
++            s->reg[AS_SIZE_L] = v;
++            s->reg[AS_SIZE_H] = v >> 32;
++        } else {
++            s->reg[AS_STATUS] = ENOMEM;
++        }
++        break;
++    case AS_FREE:
++        v = s->reg[AS_OFF_L] | (uint64_t)s->reg[AS_OFF_H] << 32;
++        s->reg[AS_STATUS] = as_free(s, v) ? 0 : EINVAL;
++        break;
++    case AS_GEN_HANDLE:
++        c = g_new0(Client, 1);
++        c->handle = s->reg[AS_HANDLE] = ++s->nexthandle;
++        c->shared = g_array_new(false, false, 8);
++        g_ptr_array_add(s->clients, c);
++        break;
++    case AS_DESTROY_HANDLE:
++        c = as_client(s, s->reg[AS_HANDLE]);
++        if (c) {
++            for (guint i = 0; i < c->shared->len; i++) {
++                as_free(s, g_array_index(c->shared, uint64_t, i));
++            }
++            g_array_free(c->shared, true);
++            g_ptr_array_remove_fast(s->clients, c);
++            g_free(c);
++        }
++        break;
++    case AS_TELL_INFO:
++        c = as_client(s, s->reg[AS_HANDLE]);
++        if (c) {
++            c->ping = s->reg[AS_INFO_L] | (uint64_t)s->reg[AS_INFO_H] << 32;
++        }
++        break;
++    default:
++        s->reg[AS_STATUS] = EINVAL;
++    }
++}
++
++static uint64_t as_read(void *opaque, hwaddr a, unsigned sz)
++{
++    GfAs *s = opaque;
++    return a / 4 < ARRAY_SIZE(s->reg) ? s->reg[a / 4] : 0;
++}
++
++static void as_write(void *opaque, hwaddr a, uint64_t v, unsigned sz)
++{
++    GfAs *s = opaque;
++
++    if (a / 4 >= ARRAY_SIZE(s->reg)) {
++        return;
++    }
++    s->reg[a / 4] = v;
++    if (a / 4 == AS_COMMAND) {
++        as_command(s, v);
++    } else if (a / 4 == AS_PING) {
++        as_ping(s, v);
++    }
++}
++
++static const MemoryRegionOps as_io = {
++    .read = as_read, .write = as_write, .endianness = DEVICE_LITTLE_ENDIAN,
++};
++
++static GfAs *the_as;
++static int as_fd = -1;
++
++int pxdroid_as_fd(uint64_t *base)
++{
++    pcibus_t b = the_as ? pci_get_bar_addr(&the_as->parent, 1) : PCI_BAR_UNMAPPED;
++
++    *base = b == PCI_BAR_UNMAPPED ? 0 : b;
++    return as_fd;
++}
++
++/* memory without a file on disk that another process can map */
++static int as_memory(size_t size)
++{
++#ifdef __ANDROID__
++    int (*make)(const char *, size_t) = NULL;
++    void *lib = dlopen("libandroid.so", RTLD_NOW);
++
++    if (lib) {
++        make = (int (*)(const char *, size_t))dlsym(lib, "ASharedMemory_create");
++    }
++    int fd = make ? make("pxdroid", size) : -1;
++
++    if (fd < 0) {                       /* the same, without Android's help */
++        fd = syscall(__NR_memfd_create, "pxdroid", 1 /* MFD_CLOEXEC */);
++        if (fd >= 0 && ftruncate(fd, size)) {
++            close(fd);
++            fd = -1;
++        }
++    }
++    return fd;
++#else
++    int fd = memfd_create("pxdroid", MFD_CLOEXEC);
++
++    if (fd >= 0 && ftruncate(fd, size)) {
++        close(fd);
++        fd = -1;
++    }
++    return fd;
++#endif
++}
++
++void *pxdroid_as_ptr(uint64_t off, size_t n)
++{
++    if (!the_as) {
++        return NULL;
++    }
++    if (off >= AS_AREA) {               /* a guest address instead */
++        off -= pci_get_bar_addr(&the_as->parent, 1);
++    }
++    if (off >= AS_AREA || n > AS_AREA - off) {
++        return NULL;
++    }
++    return memory_region_get_ram_ptr(&the_as->area) + off;
++}
++
++static void as_realize(PCIDevice *d, Error **errp)
++{
++    GfAs *s = GF_AS(d);
++    void *mem;
++
++    the_as = s;
++
++    px_debug = getenv("PXDROID_DEBUG");
++    s->blocks = g_array_new(false, false, sizeof(Block));
++    s->clients = g_ptr_array_new();
++    memory_region_init_io(&s->io, OBJECT(s), &as_io, s, "goldfish-as", 4096);
++    as_fd = as_memory(AS_AREA);
++    mem = as_fd < 0 ? MAP_FAILED : mmap(NULL, AS_AREA, PROT_READ | PROT_WRITE,
++                                        MAP_SHARED | MAP_NORESERVE, as_fd, 0);
++    if (mem == MAP_FAILED) {
++        error_setg_errno(errp, errno, "no shared memory");
++        return;
++    }
++    memory_region_init_ram_ptr(&s->area, OBJECT(s), "goldfish-as-area", AS_AREA,
++                               mem);
++    pci_register_bar(d, 0, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->io);
++    pci_register_bar(d, 1, PCI_BASE_ADDRESS_SPACE_MEMORY |
++                     PCI_BASE_ADDRESS_MEM_PREFETCH |
++                     PCI_BASE_ADDRESS_MEM_TYPE_64, &s->area);
++}
++
++static void as_class_init(ObjectClass *k, const void *data)
++{
++    PCIDeviceClass *c = PCI_DEVICE_CLASS(k);
++
++    c->realize = as_realize;
++    c->vendor_id = 0x607d;
++    c->device_id = 0xf153;
++    c->revision = 1;
++    c->class_id = PCI_CLASS_OTHERS;
++    DEVICE_CLASS(k)->hotpluggable = false;
++}
++
++static const TypeInfo as_types[] = {
++    { .name = TYPE_GF_AS, .parent = TYPE_PCI_DEVICE,
++      .instance_size = sizeof(GfAs), .class_init = as_class_init,
++      .interfaces = (const InterfaceInfo[]) {
++          { INTERFACE_CONVENTIONAL_PCI_DEVICE }, { } } },
++};
++DEFINE_TYPES(as_types)
 diff --git a/hw/misc/pxdroid_io.c b/hw/misc/pxdroid_io.c
 new file mode 100644
-index 0000000..444ea33
+index 0000000..7f649bd
 --- /dev/null
 +++ b/hw/misc/pxdroid_io.c
-@@ -0,0 +1,841 @@
+@@ -0,0 +1,1463 @@
 +/*
 + * pxdroid: the goldfish pipe with its modem and camera services, the goldfish
 + * sound device, and the socket that joins them to the app.
@@ -817,6 +1328,10 @@ index 0000000..444ea33
 +#include "chardev/char-fe.h"
 +#include "system/address-spaces.h"
 +#include "system/dma.h"
++#include "qemu/main-loop.h"
++#include "qemu/guest-random.h"
++#include <sys/socket.h>
++#include <sys/un.h>
 +#include "pxdroid.h"
 +
 +typedef struct Pipe Pipe;
@@ -834,8 +1349,11 @@ index 0000000..444ea33
 +    size_t outpos;
 +    GString *in;                        /* name, then partial queries */
 +    uint32_t want, wakes;
-+    bool dead, orphan;
++    bool dead, full;
 +    void *priv;
++    int fd;                             /* connection to the renderer */
++    uint32_t id, maxbufs;               /* protocol 2 */
++    uint64_t cmdbuf;
 +    QTAILQ_ENTRY(Pipe) next;
 +};
 +
@@ -847,6 +1365,11 @@ index 0000000..444ea33
 +    qemu_irq irq;
 +    CharFrontend link;
 +    QTAILQ_HEAD(, Pipe) pipes;
++    uint32_t version;
++    char *renderer;                     /* path of the renderer's socket */
++    char *props;                        /* name=value;... for qemu-props */
++    uint64_t sigbuf, openbuf;           /* protocol 2 */
++    uint32_t sigcount;
 +    uint32_t status, size, irq_wakes, half;
 +    uint64_t channel, address, params, irq_channel;
 +    GByteArray *rx;                     /* partial message from the app */
@@ -965,7 +1488,7 @@ index 0000000..444ea33
 +    return v < 0 ? 0 : v > 255 ? 255 : v;
 +}
 +
-+static void cam_frame(Pipe *p, size_t vn, size_t pn)
++static void cam_frame(Pipe *p, size_t vn, size_t pn, bool time)
 +{
 +    int w = cam.w, h = cam.h;
 +    size_t y = w * h, c = (w / 2) * (h / 2), n = y + 2 * c;
@@ -988,7 +1511,7 @@ index 0000000..444ea33
 +    Y = cam.f;
 +    U = Y + y;
 +    V = U + c;
-+    b = g_malloc0(vn + pn);
++    b = g_malloc0(vn + pn + 8);
 +    if (vn >= n) {
 +        memcpy(b, Y, y);
 +        o = b + y;
@@ -1023,7 +1546,84 @@ index 0000000..444ea33
 +            }
 +        }
 +    }
++    if (time) {                         /* when it was taken, ns */
++        stq_le_p(b + vn + pn, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
++        pn += 8;
++    }
 +    cam_reply(p, "ok:", b, vn + pn);
++}
++
++/* Android 11 names a place in the memory both sides share instead. */
++static bool cam_shared(Pipe *p, int w, int h, uint32_t pix, uint64_t off)
++{
++    size_t y = w * h, c = (w / 2) * (h / 2);
++    bool rgb = pix == 0x34424752;       /* RGB4 */
++    uint8_t *o, *u8, *v8;
++    const uint8_t *Y, *U, *V;
++
++    if (!cam.on || cam.user != p || w < 16 || h < 16 || w > 1920 || h > 1088 ||
++        (w | h) & 1) {
++        return false;
++    }
++    o = pxdroid_as_ptr(off, rgb ? y * 4 : y + 2 * c);
++    if (!o) {
++        return false;
++    }
++    if (!cam.f || cam.fw != cam.w || cam.fh != cam.h) {
++        memset(o, rgb ? 0 : 16, rgb ? y * 4 : y);
++        if (!rgb) {
++            memset(o + y, 128, 2 * c);
++        }
++        return true;
++    }
++    Y = cam.f;
++    U = Y + cam.fw * cam.fh;
++    V = U + (cam.fw / 2) * (cam.fh / 2);
++    if (rgb) {
++        for (int j = 0; j < h; j++) {
++            int sj = j * cam.fh / h;
++            for (int i = 0; i < w; i++, o += 4) {
++                int si = i * cam.fw / w, k = (sj / 2) * (cam.fw / 2) + si / 2;
++                int l = 298 * (Y[sj * cam.fw + si] - 16) + 128;
++                int u = U[k] - 128, v = V[k] - 128;
++                o[0] = clamp8((l + 409 * v) >> 8);
++                o[1] = clamp8((l - 100 * u - 208 * v) >> 8);
++                o[2] = clamp8((l + 516 * u) >> 8);
++                o[3] = 255;
++            }
++        }
++        return true;
++    }
++    for (int j = 0; j < h; j++, o += w) {
++        const uint8_t *r = Y + (j * cam.fh / h) * cam.fw;
++        if (w == cam.fw) {
++            memcpy(o, r, w);
++        } else {
++            for (int i = 0; i < w; i++) {
++                o[i] = r[i * cam.fw / w];
++            }
++        }
++    }
++    u8 = o;
++    v8 = o + c;
++    if (pix == 0x32315659) {            /* YV12: V comes first */
++        v8 = o;
++        u8 = o + c;
++    }
++    for (int j = 0; j < h / 2; j++) {
++        int row = (j * (cam.fh / 2) / (h / 2)) * (cam.fw / 2);
++        for (int i = 0; i < w / 2; i++) {
++            int k = row + i * (cam.fw / 2) / (w / 2);
++            if (pix == 0x3132564e || pix == 0x3231564e) {   /* NV21, NV12 */
++                *o++ = pix == 0x3132564e ? V[k] : U[k];
++                *o++ = pix == 0x3132564e ? U[k] : V[k];
++            } else {
++                *u8++ = U[k];
++                *v8++ = V[k];
++            }
++        }
++    }
++    return true;
 +}
 +
 +static void cam_open(Pipe *p, const char *args)
@@ -1036,6 +1636,7 @@ index 0000000..444ea33
 +    int w = 0, h = 0;
 +    unsigned pix = 0;
 +    size_t v = 0, pv = 0;
++    uint64_t off = 0;
 +
 +    if (px_debug && strncmp(q, "frame", 5)) {
 +        fprintf(stderr, "camera< %s\n", q);
@@ -1068,8 +1669,27 @@ index 0000000..444ea33
 +        pxdroid_send(PX_CAM_START, m, 6);
 +        cam_reply(p, "ok", NULL, 0);
 +    } else if (sscanf(q, "frame video=%zu preview=%zu", &v, &pv) == 2) {
-+        cam_frame(p, v, pv);
++        static int seen;
++        if (px_debug && seen++ < 3) {
++            fprintf(stderr, "camera< %s\n", q);
++        }
++        cam_frame(p, v, pv, strstr(q, "time=1"));
++    } else if (sscanf(q, "frame dim=%dx%d pix=%u offset=%" SCNu64, &w, &h, &pix,
++                      &off) == 4) {
++        static int seen;
++        if (px_debug && seen++ < 3) {
++            fprintf(stderr, "camera< %s\n", q);
++        }
++        if (cam_shared(p, w, h, pix, off)) {
++            uint64_t t = cpu_to_le64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
++            cam_reply(p, "ok:", &t, sizeof(t));
++        } else {
++            cam_reply(p, "ko:no picture", NULL, 0);
++        }
 +    } else {
++        if (px_debug) {
++            fprintf(stderr, "camera< %s (unknown)\n", q);
++        }
 +        cam_reply(p, "ko:unknown query", NULL, 0);
 +    }
 +}
@@ -1090,9 +1710,273 @@ index 0000000..444ea33
 +    }
 +}
 +
++/* -------------------------------------- small services with framed messages */
++static void framed(Pipe *p, const char *s)
++{
++    g_autofree char *m = g_strdup_printf("%04zx%s", strlen(s), s);
++    pipe_reply(p, m, strlen(m));
++}
++
++/* qemu-props asks for "list" once and stores what it gets as vendor.* */
++static void props_data(Pipe *p, const uint8_t *d, size_t n)
++{
++    g_string_append_len(p->in, (const char *)d, n);
++    if (px_debug) {
++        fprintf(stderr, "props< %s\n", p->in->str);
++    }
++    if (strstr(p->in->str, "list")) {
++        g_auto(GStrv) l = g_strsplit(the_pipe->props ? the_pipe->props : "",
++                                     ";", -1);
++        for (int i = 0; l[i]; i++) {
++            if (*l[i]) {
++                framed(p, l[i]);
++            }
++        }
++        framed(p, "");
++        g_string_truncate(p->in, 0);
++    }
++}
++
++static void quiet_data(Pipe *p, const uint8_t *d, size_t n)
++{
++    if (px_debug) {
++        fprintf(stderr, "quiet %u< %.*s\n", p->id, (int)MIN(n, 80), d);
++    }
++}
++
++/* Odd jobs: random numbers for the guest's pool, signs of life. */
++static void misc_data(Pipe *p, const uint8_t *d, size_t n)
++{
++    uint32_t len;
++    const char *m;
++
++    g_string_append_len(p->in, (const char *)d, n);
++    while (p->in->len >= 4) {
++        len = ldl_le_p(p->in->str);
++        if (len > 4096) {
++            p->dead = true;
++            return;
++        }
++        if (p->in->len - 4 < len) {
++            return;
++        }
++        m = p->in->str + 4;
++        if (len > 11 && g_str_has_prefix(m, "get_random=")) {
++            uint32_t k = MIN(atoi(m + 11), 4096);
++            uint8_t b[4096 + 4];
++            stl_le_p(b, k);
++            qemu_guest_getrandom_nofail(b + 4, k);
++            pipe_reply(p, b, k + 4);
++        } else {
++            pipe_reply(p, "\3\0\0\0OK", 7);
++        }
++        g_string_erase(p->in, 0, 4 + len);
++    }
++}
++
++/* the phone's orientation sensor; the app may send new values */
++static Pipe *sensors;
++static QEMUTimer *sensor_timer;
++static bool accel_on;
++static float accel[3] = { 0, 9.6, 2 };
++
++static void sensor_tick(void *opaque)
++{
++    char m[96];
++
++    if (sensors && accel_on) {
++        snprintf(m, sizeof(m), "acceleration:%g:%g:%g", accel[0], accel[1],
++                 accel[2]);
++        framed(sensors, m);
++        snprintf(m, sizeof(m), "sync:%" PRId64,
++                 qemu_clock_get_us(QEMU_CLOCK_VIRTUAL));
++        framed(sensors, m);
++        timer_mod(sensor_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 200);
++    }
++}
++
++static void sensors_data(Pipe *p, const uint8_t *d, size_t n)
++{
++    unsigned len;
++
++    g_string_append_len(p->in, (const char *)d, n);
++    while (p->in->len >= 4 && sscanf(p->in->str, "%4x", &len) == 1 &&
++           p->in->len >= 4 + len) {
++        g_autofree char *q = g_strndup(p->in->str + 4, len);
++        g_string_erase(p->in, 0, 4 + len);
++        if (px_debug && strncmp(q, "time:", 5)) {
++            fprintf(stderr, "sensors< %s\n", q);
++        }
++        if (!strcmp(q, "list-sensors")) {
++            framed(p, "1");             /* bit 0: accelerometer */
++        } else if (!strncmp(q, "set:acceleration:", 17)) {
++            sensors = p;
++            accel_on = q[17] == '1';
++            sensor_tick(NULL);
++        }
++    }
++}
++
++static void sensors_close(Pipe *p)
++{
++    if (sensors == p) {
++        sensors = NULL;
++        accel_on = false;
++    }
++}
++
++/* -------------------------------------------------- pipes to the renderer */
++static void gl_readable(void *opaque);
++static void gl_writable(void *opaque);
++
++static void gl_watch(Pipe *p)
++{
++    bool r = !p->dead && p->out->len - p->outpos < 1 << 20;
++
++    if (p->fd >= 0) {
++        qemu_set_fd_handler(p->fd, r ? gl_readable : NULL,
++                            p->full && !p->dead ? gl_writable : NULL, p);
++    }
++}
++
++static bool gl_pull(Pipe *p)
++{
++    uint8_t b[65536];
++    bool got = false;
++
++    while (p->fd >= 0 && !p->dead && p->out->len - p->outpos < 4 << 20) {
++        ssize_t n = recv(p->fd, b, sizeof(b), MSG_DONTWAIT);
++        if (n > 0) {
++            g_byte_array_append(p->out, b, n);
++            got = true;
++            if (n < sizeof(b)) {
++                break;
++            }
++            continue;
++        }
++        if (n < 0 && errno == EINTR) {
++            continue;
++        }
++        if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) {
++            p->dead = true;
++        }
++        break;
++    }
++    return got;
++}
++
++static void gl_readable(void *opaque)
++{
++    Pipe *p = opaque;
++
++    if (gl_pull(p)) {
++        pipe_wake(p, WAKE_READ);
++    }
++    if (p->dead) {
++        p->wakes |= WAKE_CLOSED;
++        qemu_irq_raise(the_pipe->irq);
++    }
++    gl_watch(p);
++}
++
++static void gl_writable(void *opaque)
++{
++    Pipe *p = opaque;
++
++    p->full = false;
++    pipe_wake(p, WAKE_WRITE);
++    gl_watch(p);
++}
++
++/* the renderer learns the service's name first, ended by NUL */
++/*
++ * Android 10 and 11 leave finished pictures in the shared memory card and only
++ * name the place, so the renderer has to see that memory too.
++ */
++static void gl_share_memory(const struct sockaddr_un *a)
++{
++    static uint64_t told;
++    uint64_t base;
++    int mem = pxdroid_as_fd(&base), fd;
++    struct {
++        uint64_t base, size;
++    } m;
++    struct iovec v = { &m, sizeof(m) };
++    union {
++        struct cmsghdr h;
++        char b[CMSG_SPACE(sizeof(int))];
++    } c = {};
++    struct msghdr h = { .msg_iov = &v, .msg_iovlen = 1, .msg_control = c.b,
++                        .msg_controllen = sizeof(c.b) };
++    char ack;
++
++    if (mem < 0 || !base || base == told) {
++        return;
++    }
++    m.base = base;
++    m.size = PXDROID_AS_AREA;
++    c.h.cmsg_level = SOL_SOCKET;
++    c.h.cmsg_type = SCM_RIGHTS;
++    c.h.cmsg_len = CMSG_LEN(sizeof(int));
++    memcpy(CMSG_DATA(&c.h), &mem, sizeof(int));
++    fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++    if (fd < 0) {
++        return;
++    }
++    if (!connect(fd, (const struct sockaddr *)a, sizeof(*a)) &&
++        send(fd, "memory", 7, MSG_NOSIGNAL) == 7 &&
++        sendmsg(fd, &h, MSG_NOSIGNAL) == sizeof(m) &&
++        recv(fd, &ack, 1, 0) == 1) {
++        told = base;
++    } else {
++        fprintf(stderr, "renderer did not take the shared memory\n");
++    }
++    close(fd);
++}
++
++static void gl_open_as(Pipe *p, const char *name)
++{
++    struct sockaddr_un a = { .sun_family = AF_UNIX };
++    int big = 1 << 20;
++
++    if (!the_pipe->renderer || strlen(the_pipe->renderer) >= sizeof(a.sun_path)) {
++        p->dead = true;
++        return;
++    }
++    strcpy(a.sun_path, the_pipe->renderer);
++    gl_share_memory(&a);
++    p->fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++    if (p->fd < 0 || connect(p->fd, (struct sockaddr *)&a, sizeof(a)) < 0) {
++        fprintf(stderr, "renderer not reachable: %s\n", strerror(errno));
++        p->dead = true;
++        return;
++    }
++    setsockopt(p->fd, SOL_SOCKET, SO_SNDBUF, &big, sizeof(big));
++    if (send(p->fd, name, strlen(name) + 1, MSG_NOSIGNAL) < 0) {
++        p->dead = true;
++        return;
++    }
++    gl_watch(p);
++}
++
++static void gl_open(Pipe *p, const char *a) { gl_open_as(p, "opengles"); }
++static void proc_open(Pipe *p, const char *a) { gl_open_as(p, "process"); }
++static void ref_open(Pipe *p, const char *a) { gl_open_as(p, "refcount"); }
++
 +static const Service services[] = {
++    { "pipe:opengles", gl_open },
++    { "pipe:GLProcessPipe", proc_open },
++    { "pipe:refcount", ref_open },
 +    { "pipe:qemud:gsm", gsm_open, gsm_data, gsm_close },
 +    { "pipe:qemud:camera", cam_open, cam_data, cam_off },
++    { "pipe:qemud:boot-properties", NULL, props_data },
++    { "pipe:qemud:sensors", NULL, sensors_data, sensors_close },
++    { "pipe:qemud:fingerprintlisten", NULL, quiet_data },
++    { "pipe:qemud:gps", NULL, quiet_data },     /* never finds a satellite */
++    { "pipe:clipboard", NULL, quiet_data },
++    { "pipe:qemud:adb-key", NULL, quiet_data },
++    { "pipe:qemud:QemuMiscPipe", NULL, misc_data },
++    { "pipe:QemuMiscPipe", NULL, misc_data },
 +};
 +
 +/* --------------------------------------------------------------- pipe */
@@ -1112,6 +1996,10 @@ index 0000000..444ea33
 +    if (p->svc && p->svc->close) {
 +        p->svc->close(p);
 +    }
++    if (p->fd >= 0) {
++        qemu_set_fd_handler(p->fd, NULL, NULL, NULL);
++        close(p->fd);
++    }
 +    QTAILQ_REMOVE(&s->pipes, p, next);
 +    g_byte_array_free(p->out, true);
 +    g_string_free(p->in, true);
@@ -1119,7 +2007,8 @@ index 0000000..444ea33
 +    pipe_irq(s);
 +}
 +
-+static int pipe_input(Pipe *p, const uint8_t *d, size_t n)
++/* returns bytes taken, or an error */
++static ssize_t pipe_input(Pipe *p, const uint8_t *d, size_t n)
 +{
 +    size_t i = 0;
 +
@@ -1134,20 +2023,50 @@ index 0000000..444ea33
 +            size_t l = strlen(services[k].name);
 +            if (!strncmp(p->in->str, services[k].name, l) &&
 +                (!p->in->str[l] || p->in->str[l] == ':')) {
-+                g_autofree char *args = g_strdup(p->in->str + l);
 +                p->svc = &services[k];
-+                g_string_truncate(p->in, 0);
-+                p->svc->open(p, args);
 +                break;
 +            }
++        }
++        if (px_debug) {
++            fprintf(stderr, "pipe %u: %s%s\n", p->id, p->in->str,
++                    p->svc ? "" : " (refused)");
 +        }
 +        if (!p->svc) {
 +            p->dead = true;
 +            return E_INVAL;
 +        }
++        {
++            g_autofree char *args = g_strdup(p->in->str + strlen(p->svc->name));
++            g_string_truncate(p->in, 0);
++            if (p->svc->open) {
++                p->svc->open(p, args);
++            }
++        }
 +        i++;                            /* the NUL */
 +    }
-+    if (i < n) {
++    if (i >= n) {
++        return n;
++    }
++    if (p->fd >= 0) {
++        ssize_t r;
++        do {
++            r = send(p->fd, d + i, n - i, MSG_DONTWAIT | MSG_NOSIGNAL);
++        } while (r < 0 && errno == EINTR);
++        if (r < 0) {
++            if (errno == EAGAIN || errno == EWOULDBLOCK) {
++                p->full = true;
++                gl_watch(p);
++                return i ? (ssize_t)i : E_AGAIN;
++            }
++            p->dead = true;
++            return E_IO;
++        }
++        return i + r;
++    }
++    if (p->dead) {
++        return E_IO;
++    }
++    if (p->svc->data) {
 +        p->svc->data(p, d + i, n - i);
 +    }
 +    return n;
@@ -1164,6 +2083,7 @@ index 0000000..444ea33
 +        }
 +        p = g_new0(Pipe, 1);
 +        p->channel = ch;
++        p->fd = -1;
 +        p->out = g_byte_array_new();
 +        p->in = g_string_new("");
 +        QTAILQ_INSERT_TAIL(&s->pipes, p, next);
@@ -1177,22 +2097,33 @@ index 0000000..444ea33
 +        pipe_free(s, p);
 +        return 0;
 +    case CMD_POLL:
-+        return (p->out->len > p->outpos ? 1 : 0) | 2 | (p->dead ? 4 : 0);
++        if (p->fd >= 0 && p->out->len == p->outpos) {
++            gl_pull(p);
++        }
++        return (p->out->len > p->outpos ? 1 : 0) | (p->full ? 0 : 2) |
++               (p->dead ? 4 : 0);
 +    case CMD_WRITE: {
-+        g_autofree uint8_t *b = NULL;
++        hwaddr l = size;
++        void *m;
++        int r;
 +        if (p->dead) {
 +            return E_IO;
 +        }
-+        if (size > 1 << 20) {
++        m = address_space_map(&address_space_memory, addr, &l, false,
++                              MEMTXATTRS_UNSPECIFIED);
++        if (!m) {
 +            return E_INVAL;
 +        }
-+        b = g_malloc(size + 1);
-+        dma_memory_read(&address_space_memory, addr, b, size,
-+                        MEMTXATTRS_UNSPECIFIED);
-+        return pipe_input(p, b, size);
++        r = pipe_input(p, m, l);
++        address_space_unmap(&address_space_memory, m, l, false, 0);
++        return r;
 +    }
 +    case CMD_READ: {
-+        size_t n = MIN(size, p->out->len - p->outpos);
++        size_t n;
++        if (p->out->len == p->outpos) {
++            gl_pull(p);
++        }
++        n = MIN(size, p->out->len - p->outpos);
 +        if (!n) {
 +            return p->dead ? E_IO : E_AGAIN;
 +        }
@@ -1202,12 +2133,15 @@ index 0000000..444ea33
 +        if (p->outpos == p->out->len) {
 +            g_byte_array_set_size(p->out, 0);
 +            p->outpos = 0;
++            gl_watch(p);
 +        }
 +        return n;
 +    }
 +    case CMD_WAKE_WRITE:
 +        p->want |= WAKE_WRITE;
-+        pipe_wake(p, WAKE_WRITE);
++        if (!p->full || p->dead) {
++            pipe_wake(p, WAKE_WRITE);
++        }
 +        return 0;
 +    case CMD_WAKE_READ:
 +        p->want |= WAKE_READ;
@@ -1297,6 +2231,197 @@ index 0000000..444ea33
 +    .read = pipe_read, .write = pipe_write, .endianness = DEVICE_LITTLE_ENDIAN,
 +};
 +
++/* -------------------------------------------------- protocol version 2 */
++static void pipe_rw(Pipe *p, bool write, int32_t *status, uint32_t *done)
++{
++    uint32_t count;
++    g_autofree uint8_t *params = NULL;
++    uint64_t base = p->cmdbuf + 16;
++    size_t len = 8 + p->maxbufs * 12;
++
++    *done = 0;
++    *status = E_INVAL;
++    params = g_malloc(len);
++    dma_memory_read(&address_space_memory, base, params, len,
++                    MEMTXATTRS_UNSPECIFIED);
++    count = ldl_le_p(params);
++    if (count > p->maxbufs) {
++        return;
++    }
++    if (p->dead && (write || p->out->len == p->outpos)) {
++        *status = E_IO;
++        return;
++    }
++    for (uint32_t i = 0; i < count; i++) {
++        uint64_t gpa = ldq_le_p(params + 8 + i * 8);
++        uint32_t size = ldl_le_p(params + 8 + p->maxbufs * 8 + i * 4);
++        ssize_t r;
++
++        if (write) {
++            hwaddr l = size;
++            void *m = address_space_map(&address_space_memory, gpa, &l, false,
++                                        MEMTXATTRS_UNSPECIFIED);
++            if (!m || l != size) {
++                if (m) {
++                    address_space_unmap(&address_space_memory, m, l, false, 0);
++                }
++                break;
++            }
++            r = pipe_input(p, m, size);
++            address_space_unmap(&address_space_memory, m, l, false, 0);
++        } else {
++            if (p->out->len == p->outpos) {
++                gl_pull(p);
++            }
++            r = MIN(size, p->out->len - p->outpos);
++            if (!r) {
++                r = p->dead ? E_IO : E_AGAIN;
++            } else {
++                dma_memory_write(&address_space_memory, gpa,
++                                 p->out->data + p->outpos, r,
++                                 MEMTXATTRS_UNSPECIFIED);
++                p->outpos += r;
++                if (p->outpos == p->out->len) {
++                    g_byte_array_set_size(p->out, 0);
++                    p->outpos = 0;
++                    if (p->fd >= 0) {
++                        gl_watch(p);
++                    }
++                }
++            }
++        }
++        if (r < 0) {
++            *status = *done ? (int32_t)*done : r;
++            return;
++        }
++        *done += r;
++        *status = *done;
++        if (r < size) {
++            return;
++        }
++    }
++}
++
++static void pipe2_command(GfPipe *s, uint32_t id)
++{
++    Pipe *p;
++    uint32_t cmd, done;
++    int32_t status = 0;
++    uint8_t b[16];
++
++    QTAILQ_FOREACH(p, &s->pipes, next) {
++        if (p->id == id) {
++            break;
++        }
++    }
++    if (!p) {
++        /* open: u64 command buffer, u32 buffers per command */
++        dma_memory_read(&address_space_memory, s->openbuf, b, 12,
++                        MEMTXATTRS_UNSPECIFIED);
++        p = g_new0(Pipe, 1);
++        p->id = id;
++        p->fd = -1;
++        p->cmdbuf = ldq_le_p(b);
++        p->maxbufs = MIN(ldl_le_p(b + 8), 1024);
++        p->out = g_byte_array_new();
++        p->in = g_string_new("");
++        QTAILQ_INSERT_TAIL(&s->pipes, p, next);
++    } else if (QTAILQ_FIRST(&s->pipes) != p) {
++        QTAILQ_REMOVE(&s->pipes, p, next);      /* the busiest ones in front */
++        QTAILQ_INSERT_HEAD(&s->pipes, p, next);
++    }
++    /* s32 command, s32 id, s32 status, s32 pad, then the parameters */
++    dma_memory_read(&address_space_memory, p->cmdbuf, b, 16,
++                    MEMTXATTRS_UNSPECIFIED);
++    cmd = ldl_le_p(b);
++    switch (cmd) {
++    case CMD_OPEN:
++        break;
++    case CMD_CLOSE:
++        stl_le_p(b, 0);
++        dma_memory_write(&address_space_memory, p->cmdbuf + 8, b, 4,
++                         MEMTXATTRS_UNSPECIFIED);
++        pipe_free(s, p);
++        return;
++    case CMD_POLL:
++        if (p->fd >= 0 && p->out->len == p->outpos) {
++            gl_pull(p);
++        }
++        status = (p->out->len > p->outpos ? 1 : 0) | (p->full ? 0 : 2) |
++                 (p->dead ? 4 : 0);
++        break;
++    case CMD_WRITE:
++    case CMD_READ:
++        pipe_rw(p, cmd == CMD_WRITE, &status, &done);
++        stl_le_p(b, done);
++        dma_memory_write(&address_space_memory, p->cmdbuf + 20, b, 4,
++                         MEMTXATTRS_UNSPECIFIED);
++        break;
++    case CMD_WAKE_WRITE:
++        p->want |= WAKE_WRITE;
++        if (!p->full || p->dead) {
++            pipe_wake(p, WAKE_WRITE);
++        }
++        break;
++    case CMD_WAKE_READ:
++        p->want |= WAKE_READ;
++        if (p->out->len > p->outpos || p->dead) {
++            pipe_wake(p, WAKE_READ);
++        }
++        break;
++    default:
++        status = E_INVAL;
++    }
++    stl_le_p(b, status);
++    dma_memory_write(&address_space_memory, p->cmdbuf + 8, b, 4,
++                     MEMTXATTRS_UNSPECIFIED);
++}
++
++static uint64_t pipe2_read(void *opaque, hwaddr a, unsigned sz)
++{
++    GfPipe *s = opaque;
++    uint32_t n = 0;
++    Pipe *p;
++
++    switch (a) {
++    case 0x24:
++        return 2;                       /* protocol version */
++    case 0x30:                          /* who has news: u32 id, u32 flags */
++        QTAILQ_FOREACH(p, &s->pipes, next) {
++            uint8_t b[8];
++            if (!p->wakes || n == s->sigcount) {
++                continue;
++            }
++            stl_le_p(b, p->id);
++            stl_le_p(b + 4, p->wakes);
++            p->wakes = 0;
++            dma_memory_write(&address_space_memory, s->sigbuf + 8 * n++, b, 8,
++                             MEMTXATTRS_UNSPECIFIED);
++        }
++        pipe_irq(s);
++        return n;
++    }
++    return 0;
++}
++
++static void pipe2_write(void *opaque, hwaddr a, uint64_t v, unsigned sz)
++{
++    GfPipe *s = opaque;
++
++    switch (a) {
++    case 0x00: pipe2_command(s, v); break;
++    case 0x04: s->sigbuf = deposit64(s->sigbuf, 32, 32, v); break;
++    case 0x08: s->sigbuf = deposit64(s->sigbuf, 0, 32, v); break;
++    case 0x0c: s->sigcount = v; break;
++    case 0x14: s->openbuf = deposit64(s->openbuf, 32, 32, v); break;
++    case 0x18: s->openbuf = deposit64(s->openbuf, 0, 32, v); break;
++    }
++}
++
++static const MemoryRegionOps pipe2_io = {
++    .read = pipe2_read, .write = pipe2_write, .endianness = DEVICE_LITTLE_ENDIAN,
++};
++
 +/* --------------------------------------------------- messages from the app */
 +static void mic_data(const uint8_t *d, size_t n);
 +
@@ -1317,7 +2442,9 @@ index 0000000..444ea33
 +        modem_hangup();
 +        break;
 +    case PX_IN_MIC:
-+        mic_data(d, n);
++        if (!pxdroid_mic_in(d, n)) {
++            mic_data(d, n);
++        }
 +        break;
 +    case PX_IN_CAM: {
 +        int w, h;
@@ -1384,7 +2511,10 @@ index 0000000..444ea33
 +    s->rx = g_byte_array_new();
 +    the_pipe = s;
 +    px_debug = getenv("PXDROID_DEBUG");
-+    memory_region_init_io(&s->io, OBJECT(s), &pipe_io, s, TYPE_GF_PIPE, 0x2000);
++    memory_region_init_io(&s->io, OBJECT(s),
++                          s->version == 2 ? &pipe2_io : &pipe_io, s,
++                          TYPE_GF_PIPE, 0x2000);
++    sensor_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, sensor_tick, NULL);
 +    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->io);
 +    sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->irq);
 +    modem_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, modem_tick, NULL);
@@ -1395,6 +2525,9 @@ index 0000000..444ea33
 +
 +static const Property pipe_props[] = {
 +    DEFINE_PROP_CHR("link", GfPipe, link),
++    DEFINE_PROP_UINT32("version", GfPipe, version, 1),
++    DEFINE_PROP_STRING("renderer", GfPipe, renderer),
++    DEFINE_PROP_STRING("props", GfPipe, props),
 +};
 +
 +static void pipe_class_init(ObjectClass *k, const void *data)

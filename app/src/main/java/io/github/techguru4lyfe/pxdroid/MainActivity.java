@@ -101,23 +101,20 @@ public final class MainActivity extends Activity implements Link.Listener {
         intro.setPadding(0, dp(8), 0, dp(20));
         l.addView(intro);
         for (Model m : Model.values()) {
-            boolean works = m.image != null;
             LinearLayout c = new LinearLayout(this);
             c.setOrientation(LinearLayout.VERTICAL);
             c.setPadding(dp(18), dp(14), dp(18), dp(14));
-            c.addView(text(m.title, 18, works ? INK : DIM));
+            c.addView(text(m.title, 18, INK));
             c.addView(text(getString(R.string.sub, m.year, m.chip, m.android), 14, DIM));
-            String st = !works ? getString(R.string.not_yet) : Installer.ready(imageDir(m)) ? getString(R.string.ready) : getString(R.string.needs_download, m.image.size >> 20);
-            TextView s = text(st, 14, works ? ACCENT : DIM);
+            String st = Installer.ready(imageDir(m)) ? getString(R.string.ready) : getString(R.string.needs_download, m.image.size >> 20);
+            TextView s = text(st, 14, ACCENT);
             s.setPadding(0, dp(4), 0, 0);
             c.addView(s);
-            if (works) {
-                c.setBackground(card(CARD, 16));
-                c.setOnClickListener(v -> open(m));
-                c.setOnLongClickListener(v -> { wipe(m); return true; });
-            }
+            c.setBackground(card(CARD, 16));
+            c.setOnClickListener(v -> open(m));
+            c.setOnLongClickListener(v -> { wipe(m); return true; });
             LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            p.bottomMargin = dp(works ? 10 : 2);
+            p.bottomMargin = dp(10);
             l.addView(c, p);
         }
         ScrollView sv = new ScrollView(this);
@@ -207,7 +204,9 @@ public final class MainActivity extends Activity implements Link.Listener {
         screen = new ScreenView(this, e);
         LinearLayout l = new LinearLayout(this);
         l.setOrientation(LinearLayout.VERTICAL);
-        l.addView(screen, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+        FrameLayout place = new FrameLayout(this);
+        place.addView(screen, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER));
+        l.addView(place, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
         LinearLayout keys = new LinearLayout(this);
         keys.setGravity(Gravity.CENTER);
         keys.addView(hold(R.string.k_power, Engine.KEY_POWER), cell());

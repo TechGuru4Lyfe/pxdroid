@@ -25,9 +25,14 @@ import java.util.TimeZone;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-/** Starts QEMU with the virtual Pixel board and talks to it: frames by shared memory, touch and control by sockets. */
+/**
+ * Starts QEMU with the virtual Pixel board and talks to it by sockets. Android 7.1's picture comes by shared memory,
+ * that of later versions from Gl.
+ */
 final class Engine {
     static final int KEY_VOLUME_DOWN = 114, KEY_VOLUME_UP = 115, KEY_POWER = 116, KEY_BACK = 158;
+    /** on Android 10 and 11 positions on the touch screen run from 0 to this, on older ones they are pixels */
+    private static final int VIRTIO_MAX = 0x7fff;
     private static final int HEADER = 4096, MAGIC = 0x31425846;
 
     final Model model;
@@ -42,6 +47,7 @@ final class Engine {
     private final Link.Listener listener;
     private volatile boolean stopped, paused;
     volatile boolean started;
+    private boolean gl;
 
     Engine(Context c, Model m, Link.Listener l) {
         model = m;
@@ -62,40 +68,80 @@ final class Engine {
                 try (InputStream in = new java.util.zip.GZIPInputStream(c.getAssets().open((String) d[0]))) { Installer.sparse(in, (File) d[1], null); }
             new File(work, "made").createNewFile();
         }
-        byte[] egl;
-        try (InputStream in = c.getAssets().open("guest-egl.bin")) { egl = Ramdisk.readAll(in); }
-        Ramdisk.build(new File(images, "ramdisk.img"), rd, model, egl);
-
         SimpleDateFormat df = new SimpleDateFormat("MMddHHmmyyyy.ss", Locale.US);
         df.setTimeZone(TimeZone.getTimeZone("GMT"));
-        String size = "width=" + model.w, size2 = "height=" + model.h;
+        String size = "width=" + model.w, size2 = "height=" + model.h, date = " pxtime=" + df.format(new Date());
+        int api = model.image.api, cores = Runtime.getRuntime().availableProcessors();
+        if (model.image.gl()) cores = Math.max(2, Math.min(6, cores - 2)); else cores = Math.min(4, cores);
+        String board = "virt,android=on,gic-version=2" + (model.image.gl() ? ",dtb-randomness=off" : ""), vendor = "/dev/block/platform/a003%s.virtio_mmio/by-name/%s|ro|wait";
+        // early mounts of Android 8.0 and 9, by the disks' places on the board
+        if (api == 26) board += ",android-fstab=system|" + String.format(vendor, "600", "system") + ";vendor|" + String.format(vendor, "c00", "vendor")
+                + ";odm|" + String.format(vendor, "e00", "odm");
+        if (api == 28) board += ",android-fstab=vendor|" + String.format(vendor, "e00", "vendor") + ";odm|" + String.format(vendor, "a00", "odm");
         List<String> a = new ArrayList<>(List.of(c.getApplicationInfo().nativeLibraryDir + "/libqemu.so",
-                "-M", "virt,android=on,gic-version=2", "-cpu", "cortex-a57", "-smp", String.valueOf(Math.min(4, Runtime.getRuntime().availableProcessors())),
-                "-m", "2048", "-accel", "tcg,thread=multi,tb-size=384", "-nodefaults", "-no-reboot", "-display", "none",
-                "-global", "goldfish_fb." + size, "-global", "goldfish_fb." + size2, "-global", "goldfish_fb.shm=" + shm,
+                "-M", board, "-cpu", model.image.gl() ? "cortex-a76" : "cortex-a57", "-smp", String.valueOf(cores), "-m", api >= 28 ? "2560" : "2048",
+                "-accel", "tcg,thread=multi,tb-size=" + (model.image.gl() ? 512 : 384), "-nodefaults", "-no-reboot", "-display", "none",
+                "-global", "goldfish_fb." + size, "-global", "goldfish_fb." + size2,
                 "-global", "goldfish-events." + size, "-global", "goldfish-events." + size2, "-global", "goldfish-events.chardev=touch",
                 "-chardev", "socket,id=touch,server=on,wait=off,path=" + ts,
                 "-chardev", "socket,id=ctl,server=on,wait=off,path=" + cs, "-mon", "chardev=ctl,mode=readline",
                 "-global", "goldfish_pipe.link=link", "-chardev", "socket,id=link,server=on,wait=off,path=" + ls,
-                "-device", "virtio-net-device,netdev=pxnet,mac=52:54:00:12:34:56",
                 "-serial", "file:" + new File(work, "boot.log"),
-                "-kernel", new File(images, "kernel-ranchu").getPath(), "-initrd", rd.getPath(),
-                "-append", "console=ttyAMA0,38400 androidboot.hardware=ranchu androidboot.console=ttyAMA0 qemu=1 qemu.gles=0"
-                        + " androidboot.selinux=permissive qemu.sf.lcd_density=" + model.dpi + " android.qemud=1 android.bootanim=0 pxtime=" + df.format(new Date())));
-        // the last disk becomes vda
-        disk(a, "data", data, false);
-        disk(a, "cache", cache, false);
+                "-kernel", new File(images, "kernel-ranchu").getPath()));
+        String line = "console=ttyAMA0,38400 androidboot.hardware=ranchu androidboot.console=ttyAMA0 qemu=1 android.qemud=1"
+                + " androidboot.selinux=permissive qemu.sf.lcd_density=" + model.dpi + " android.bootanim=0" + date;
+        if (model.image.gl()) {
+            File gs = new File(work, "g.sock"), px = new File(work, "px.img");
+            PxDisk.build(c, px, model);
+            if (api != 28) Ramdisk.build(new File(images, "ramdisk.img"), rd, model.image);
+            boolean ok;
+            try { ok = Gl.start(gs.getPath(), model.w, model.h, model.dpi, 60); } catch (LinkageError e) { ok = false; }
+            if (!ok) throw new IOException(c.getString(R.string.no_gl));
+            gl = true;
+            a.addAll(List.of("-global", "goldfish_pipe.version=2", "-global", "goldfish_pipe.renderer=" + gs, "-global",
+                    "goldfish_pipe.props=qemu.sf.lcd_density=" + model.dpi + ";qemu.timezone=" + TimeZone.getDefault().getID()));
+            // The kernel's defenses against spying processors empty the emulated page tables on every system call. That
+            // makes Android several times slower and protects nothing here.
+            line += " nokaslr kpti=0" + (api >= 28 ? " mitigations=off ssbd=force-off" : "");
+            line += " quiet audit=0 qemu.gles=1 qemu.opengles.version=196608 qemu.hw.mainkeys=0 androidboot.serialno=PXDROID";
+            // Android finds its disks by their order and their place on the board; the last one becomes vda
+            if (api == 26) disk(a, "px", px, true);
+            if (api <= 28) disk(a, "vendor", new File(images, "vendor.img"), true);
+            disk(a, "data", data, false);
+            if (api == 26) disk(a, "cache", cache, false); else disk(a, "px", px, api == 28);
+            if (api == 28) line += " skip_initramfs rootwait ro init=/init root=/dev/vda1";
+            if (api >= 29) {
+                line += " androidboot.boot_devices=a003a00.virtio_mmio,a003c00.virtio_mmio androidboot.qemu.gltransport.name=pipe";
+                a.addAll(List.of("-global", "virtio-mmio.force-legacy=false", "-global", "goldfish-events.virtio=on"));
+            }
+            if (api == 28) rd = new File(images, "ramdisk.img");
+        } else {
+            byte[] egl;
+            try (InputStream in = c.getAssets().open("guest-egl.bin")) { egl = Ramdisk.readAll(in); }
+            Ramdisk.build(new File(images, "ramdisk.img"), rd, model, egl);
+            a.addAll(List.of("-global", "goldfish_fb.shm=" + shm));
+            line += " qemu.gles=0";
+            disk(a, "data", data, false);
+            disk(a, "cache", cache, false);
+        }
         disk(a, "sys", new File(images, "system.img"), true);
+        // everything else comes behind the disks, or their places would change
+        a.addAll(List.of("-device", "virtio-net-device,netdev=pxnet,mac=52:54:00:12:34:56"));
+        if (model.image.gl()) a.addAll(List.of("-device", "virtio-rng-device"));
+        if (api >= 29) a.addAll(List.of("-device", "goldfish-address-space", "-device", "virtio-multitouch-device", "-device", "virtio-keyboard-device",
+                "-audiodev", "none,id=snd,out.frequency=44100,out.channels=2,out.format=s16,in.frequency=8000,in.channels=1,in.format=s16",
+                "-device", "intel-hda", "-device", "hda-duplex,audiodev=snd,mixer=off"));
+        a.addAll(List.of("-initrd", rd.getPath(), "-append", line));
         // Android 7's init waits only one second for its device files. If the phone was busy just then, start over.
         for (int tries = 1; ; tries++) {
             launch(c, a, shm, ts, cs, ls);
-            if (devicesInTime(new File(work, "boot.log"))) break;
+            if (model.image.gl() || devicesInTime(new File(work, "boot.log"))) break;
             if (link != null) link.close();
             process.destroyForcibly().waitFor();
             if (tries == 4) throw new IOException(c.getString(R.string.too_slow));
         }
         started = true;
-        if (stopped) process.destroy(); else if (paused) command("stop");
+        if (stopped) stop(); else if (paused) command("stop");
     }
 
     private boolean devicesInTime(File log) throws IOException, InterruptedException {
@@ -124,6 +170,7 @@ final class Engine {
         Thread t = new Thread(() -> { byte[] x = new byte[4096]; try { while (drain.read(x) > 0) { } } catch (IOException ignored) { } }, "monitor");
         t.setDaemon(true);
         t.start();
+        if (model.image.gl()) return;
         try (RandomAccessFile f = new RandomAccessFile(shm, "r")) {
             map = f.getChannel().map(FileChannel.MapMode.READ_ONLY, 0, HEADER + model.w * model.h * 2L).order(ByteOrder.LITTLE_ENDIAN);
         }
@@ -172,12 +219,17 @@ final class Engine {
         return true;
     }
 
-    /* touch packets: kind, slot, a (16 bit), b (16 bit), 2 spare bytes */
-    void down(int slot, int x, int y) { packet(1, slot, x, y); }
-    void move(int slot, int x, int y) { packet(2, slot, x, y); }
+    /* touch packets: kind, slot, a (16 bit), b (16 bit), 2 spare bytes; x and y run from 0 to 1 */
+    void down(int slot, float x, float y) { packet(1, slot, at(x, model.w), at(y, model.h)); }
+    void move(int slot, float x, float y) { packet(2, slot, at(x, model.w), at(y, model.h)); }
     void up(int slot) { packet(3, slot, 0, 0); }
     void key(int code, boolean down) { packet(4, 0, code, down ? 1 : 0); }
     void sync() { packet(5, 0, 0, 0); }
+
+    private int at(float v, int size) {
+        int max = model.image.api >= 29 ? VIRTIO_MAX : size - 1;
+        return Math.max(0, Math.min(max, Math.round(v * max)));
+    }
 
     private void packet(int kind, int slot, int a, int b) {
         byte[] p = {(byte) kind, (byte) slot, (byte) a, (byte) (a >> 8), (byte) b, (byte) (b >> 8), 0, 0};
@@ -210,8 +262,9 @@ final class Engine {
         command("quit");
         Process p = process;
         out.shutdown();
-        if (p != null) new Thread(() -> {
-            try { if (!p.waitFor(5, java.util.concurrent.TimeUnit.SECONDS)) p.destroy(); } catch (InterruptedException ignored) { }
-        }).start();
+        new Thread(() -> {
+            try { if (p != null && !p.waitFor(5, java.util.concurrent.TimeUnit.SECONDS)) p.destroyForcibly().waitFor(); } catch (InterruptedException ignored) { }
+            synchronized (this) { if (gl) Gl.stop(); gl = false; }
+        }, "stop").start();
     }
 }

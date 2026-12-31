@@ -21,6 +21,7 @@ import java.util.zip.GZIPOutputStream;
 final class Ramdisk {
     private Ramdisk() {}
 
+    /** Android 7.1 */
     static void build(File google, File out, Model m, byte[] egl) throws IOException {
         byte[] cpio;
         try (InputStream in = new GZIPInputStream(new FileInputStream(google))) { cpio = readAll(in); }
@@ -46,7 +47,23 @@ final class Ramdisk {
         entry(c, 2, "init.ranchu-noencrypt.rc", 0100750, rc.getBytes(StandardCharsets.UTF_8));
         entry(c, 3, "pxegl", 040755, new byte[0]);
         entry(c, 4, "pxegl/shim.so", 0100644, egl);
-        entry(c, 5, "TRAILER!!!", 0, new byte[0]);
+        append(google, out, c, 5);
+    }
+
+    /** Android 8.0, 10 and 11: the rest is on the small extra disk (PxDisk), they only have to find it. */
+    static void build(File google, File out, Image im) throws IOException {
+        ByteArrayOutputStream c = new ByteArrayOutputStream();
+        if (im.api == 26) entry(c, 1, "odm", 040755, new byte[0]);
+        else {
+            byte[] f = PxDisk.firstMounts(im).getBytes(StandardCharsets.US_ASCII);
+            entry(c, 1, "fstab.ranchu", 0100640, f);
+            if (im.api == 30) entry(c, 2, "first_stage_ramdisk/fstab.ranchu", 0100640, f);
+        }
+        append(google, out, c, 3);
+    }
+
+    private static void append(File google, File out, ByteArrayOutputStream c, int ino) throws IOException {
+        entry(c, ino, "TRAILER!!!", 0, new byte[0]);
         try (OutputStream o = new FileOutputStream(out)) {
             o.write(Files.readAllBytes(google.toPath()));
             o.write(new byte[(int) (-google.length() & 511)]);
